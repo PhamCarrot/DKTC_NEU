@@ -1,0 +1,27 @@
+# secrets: never commit
+config.json
+config.json.test
+.env
+.env.*
+*.har
+
+# runtime data: recreated when the app runs
+data/
+data-*/
+state/
+logs/
+watchlist.json
+api_map.json
+neu.db
+neu.db-*
+neu.db.*
+_alerts.json
+backups.frozen
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# os
+Thumbs.db

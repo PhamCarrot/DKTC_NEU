@@ -1,0 +1,123 @@
+/* DKTC_NEU tokens, modelled on Notion's app values: warm neutrals, ink text,
+ * one blue for actions and focus, colour only where a state needs attention.
+ * Light is the default; dark keeps the warm cast (never blue-black). */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --page: #ffffff;
+  --sidebar: #f7f7f5;
+  --wash: rgba(55, 53, 47, 0.06);        /* chips, inputs, quiet fills */
+  --hover: rgba(55, 53, 47, 0.08);
+  --active: rgba(55, 53, 47, 0.12);
+
+  /* Lines */
+  --line: rgba(55, 53, 47, 0.09);
+  --line-strong: rgba(55, 53, 47, 0.16);
+  --ring: rgba(15, 15, 15, 0.1);         /* inset outline for inputs and buttons */
+
+  /* Text */
+  --ink: #37352f;
+  --ink-2: rgba(55, 53, 47, 0.65);
+  --ink-3: rgba(55, 53, 47, 0.45);
+  --ink-inverse: #ffffff;
+
+  /* Action and focus */
+  --blue: #2383e2;
+  --blue-hover: #0077d4;
+  --focus: rgba(35, 131, 226, 0.45);
+  --selection: rgba(35, 131, 226, 0.14);
+
+  /* State text (inline) */
+  --t-green: #448361;
+  --t-orange: #d9730d;
+  --t-red: #d44c47;
+  --t-blue: #337ea9;
+  --t-gray: #787774;
+
+  /* State fills: Notion highlight backgrounds, used for callouts and timetable blocks */
+  --f-green: #edf3ec;
+  --f-yellow: #fbf3db;
+  --f-red: #fdebec;
+  --f-blue: #e7f3f8;
+  --f-gray: #f1f1ef;
+
+  /* Tags: Notion select-option palette (fill / text) */
+  --tag-gray: #e3e2e0;   --tag-gray-t: #32302c;
+  --tag-green: #dbeddb;  --tag-green-t: #1c3829;
+  --tag-yellow: #fdecc8; --tag-yellow-t: #402c1b;
+  --tag-red: #ffe2dd;    --tag-red-t: #5d1715;
+  --tag-blue: #d3e5ef;   --tag-blue-t: #183347;
+  --tag-solid-red: #d44c47;
+
+  --danger: #e03e3e;
+  --danger-hover: #c4332b;
+
+  --shadow-pop: 0 0 0 1px rgba(15, 15, 15, 0.05), 0 3px 6px rgba(15, 15, 15, 0.1), 0 9px 24px rgba(15, 15, 15, 0.2);
+  --scrim: rgba(15, 15, 15, 0.45);
+  --snack: #2f2f2f;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --page: #191919;
+  --sidebar: #202020;
+  --wash: rgba(255, 255, 255, 0.055);
+  --hover: rgba(255, 255, 255, 0.07);
+  --active: rgba(255, 255, 255, 0.1);
+
+  --line: rgba(255, 255, 255, 0.094);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --ring: rgba(255, 255, 255, 0.13);
+
+  --ink: rgba(255, 255, 255, 0.81);
+  --ink-2: rgba(255, 255, 255, 0.52);
+  --ink-3: rgba(255, 255, 255, 0.36);
+  --ink-inverse: #191919;
+
+  --blue: #2383e2;
+  --blue-hover: #3a92e8;
+  --focus: rgba(35, 131, 226, 0.6);
+  --selection: rgba(35, 131, 226, 0.22);
+
+  --t-green: #529e72;
+  --t-orange: #c77d48;
+  --t-red: #df5452;
+  --t-blue: #379ad3;
+  --t-gray: #9b9b9b;
+
+  --f-green: #22312a;
+  --f-yellow: #3b3020;
+  --f-red: #3c2524;
+  --f-blue: #1e3140;
+  --f-gray: #2a2a2a;
+
+  --tag-gray: #5a5a5a;   --tag-gray-t: rgba(255, 255, 255, 0.88);
+  --tag-green: #2b593f;  --tag-green-t: rgba(255, 255, 255, 0.88);
+  --tag-yellow: #89632a; --tag-yellow-t: rgba(255, 255, 255, 0.9);
+  --tag-red: #6e3630;    --tag-red-t: rgba(255, 255, 255, 0.9);
+  --tag-blue: #28456c;   --tag-blue-t: rgba(255, 255, 255, 0.9);
+  --tag-solid-red: #c13c37;
+
+  --danger: #df5452;
+  --danger-hover: #e86b69;
+
+  --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 3px 6px rgba(0, 0, 0, 0.35), 0 9px 24px rgba(0, 0, 0, 0.5);
+  --scrim: rgba(0, 0, 0, 0.6);
+  --snack: #3a3a3a;
+}
+
+:root {
+  --font: ui-sans-serif, "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
+  --mono: "Cascadia Mono", Consolas, "SFMono-Regular", ui-monospace, monospace;
+
+  --r-tag: 3px;
+  --r: 4px;
+  --r-btn: 6px;
+  --r-pop: 8px;
+
+  --side-w: 208px;
+}

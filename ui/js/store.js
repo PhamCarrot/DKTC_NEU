@@ -1,0 +1,85 @@
+/**
+ * Single in-memory store. Server truth lives in `server`, `classes`, `attempts` and is only replaced
+ * from API responses or events. `ui` holds view state that is never persisted, except the theme.
+ */
+
+export const THEME_KEY = "neu-ui-theme";
+
+export const store = {
+  server: null,
+  classes: [],
+  catalogTypes: [],
+  attempts: [],
+  semesters: null,
+  conn: "connected",
+  clockOffset: 0,
+  ui: {
+    tab: "plan",
+    theme: localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light",
+    selectedItemId: null,
+    hoverItemId: null,
+    showAllBackups: false,
+    week: "all",
+    picker: null,
+    modal: null,
+    toasts: [],
+    catalog: { type: "all", query: "", day: "all", onlySeats: false },
+    log: { outcome: "all", action: "all" },
+    login: { step: "credentials", error: null, busy: false, username: "", program: null, year: null, term: null },
+    notifyResults: null,
+    busy: new Set(),
+    armedDelete: null,
+    dragId: null,
+    secrets: {},
+  },
+};
+
+let renderFn = null;
+let scheduled = false;
+let suspended = 0;
+let pending = false;
+
+export function setRenderer(fn) {
+  renderFn = fn;
+}
+
+export function requestRender() {
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(() => {
+    scheduled = false;
+    if (suspended) {
+      pending = true;
+      return;
+    }
+    renderFn?.();
+  });
+}
+
+/** Hold renders while a drag is in progress so the dragged row is not replaced under the pointer. */
+export function suspendRender() {
+  suspended += 1;
+}
+
+export function resumeRender() {
+  suspended = Math.max(0, suspended - 1);
+  if (!suspended && pending) {
+    pending = false;
+    requestRender();
+  }
+}
+
+export function serverNow() {
+  return Date.now() / 1000 + store.clockOffset;
+}
+
+let toastSeq = 0;
+export function toast(tone, text, ms = 4500) {
+  const id = ++toastSeq;
+  store.ui.toasts = [...store.ui.toasts.slice(-2), { id, tone, text }];
+  requestRender();
+  setTimeout(() => {
+    store.ui.toasts = store.ui.toasts.filter((t) => t.id !== id);
+    requestRender();
+  }, ms);
+}

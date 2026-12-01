@@ -31,7 +31,7 @@ def _expand(text: str, upper: int) -> list[int] | None:
 def parse(schedule_raw) -> tuple[list[dict], bool]:
     text = str(schedule_raw or "").strip()
     if not text:
-        return [], False
+        return [], True
     slots: list[dict] = []
     for seg in text.split(";"):
         if not seg.strip():
@@ -72,6 +72,8 @@ def overlap_weeks(a_slots: list[dict], b_slots: list[dict]) -> list[int]:
 
 def conflict_state(a: dict, b: dict) -> str:
     if not a.get("parse_ok") or not b.get("parse_ok"):
+        if (a.get("parse_ok") and not (a.get("slots") or [])) or (b.get("parse_ok") and not (b.get("slots") or [])):
+            return "clear"
         return "unknown"
     return "conflict" if overlap_weeks(a.get("slots") or [], b.get("slots") or []) else "clear"
 

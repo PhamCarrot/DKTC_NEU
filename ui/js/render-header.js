@@ -1,4 +1,4 @@
-import { creditsMeta, gateMeta, h, healthMeta } from "./model.js";
+import { gateMeta, h } from "./model.js";
 
 export function semesterOptions(semesters, current) {
   const curKey = current?.semester_key || "";
@@ -11,6 +11,14 @@ export function semesterOptions(semesters, current) {
     }
   }
   return opts.join("");
+}
+
+function renderThemeControl(theme) {
+  const isDark = theme === "dark";
+  return `<div class="seg-toggle theme-toggle" role="group" aria-label="Giao diện">
+    <button type="button" class="${!isDark ? "active" : ""}" data-act="set-theme" data-theme="light" aria-pressed="${!isDark}">Sáng</button>
+    <button type="button" class="${isDark ? "active" : ""}" data-act="set-theme" data-theme="dark" aria-pressed="${isDark}">Tối</button>
+  </div>`;
 }
 
 /** One status line in the sidebar. Calm states are plain text; states that need attention become a tag. */
@@ -30,13 +38,9 @@ export function renderSidebar(m) {
   const sess = s.session || {};
   const gateOpen = s.gate?.status === "open";
   const auto = !!s.settings?.auto_register_enabled;
-  const locked = !s.capabilities?.drop_enabled || !s.capabilities?.transfer_enabled;
   const unconfirmed = store.attempts.filter((a) => a.outcome === "unconfirmed" && !a.reconciled).length;
   const inflight = store.attempts.filter((a) => a.outcome == null).length;
   const catalogErr = (store.catalogTypes || []).some((t) => !t.ok);
-  const retry = s.health?.status === "circuit_open" && store.conn === "connected"
-    ? `<button type="button" class="btn xs danger" data-act="bot-retry">Thử lại</button>`
-    : "";
   const logCount = [
     inflight ? `<span class="tag blue" title="${inflight} lệnh đang chờ phản hồi">${inflight} đang gửi</span>` : "",
     unconfirmed ? `<span class="tag yellow" title="${unconfirmed} lần gửi chưa rõ kết quả">${unconfirmed} chưa rõ</span>` : "",
@@ -58,10 +62,13 @@ export function renderSidebar(m) {
     </select>
   </div>
   <nav class="side-nav" role="tablist" aria-label="Màn hình">
-    ${tabs.map(([id, key, label, extra]) => `
-      <button type="button" role="tab" class="nav-item${ui.tab === id ? " active" : ""}" aria-selected="${ui.tab === id}" data-act="tab" data-tab="${id}" title="Phím ${key}">
+    ${tabs.map(([id, key, label, extra]) => {
+      const active = ui.tab === id;
+      return `
+      <button type="button" id="tab-${id}" role="tab" class="nav-item${active ? " active" : ""}" aria-selected="${active}" aria-controls="r-main" tabindex="${active ? 0 : -1}" data-act="tab" data-tab="${id}" title="Phím ${key}">
         <span class="nav-label">${h(label)}</span>${extra}
-      </button>`).join("")}
+      </button>`;
+    }).join("")}
   </nav>
   <section class="side-section" aria-label="Trạng thái">
     <div class="side-label">Trạng thái</div>
@@ -73,18 +80,15 @@ export function renderSidebar(m) {
       </button>
     </div>
     ${prop("Cổng", gateMeta(s.gate), "info-gate")}
-    ${prop("Bot", healthMeta(s.health, store.conn), "info-bot", retry)}
-    ${prop("Tín chỉ", creditsMeta(s.credits, s.gate), "info-credits")}
-    ${prop("Hủy/đổi lớp", locked ? { tone: "neutral", text: "Khóa (H4/H5)" } : { tone: "warn", text: "Mở" }, "info-locks")}
   </section>
   <div class="side-foot">
-    <button type="button" class="nav-item" data-act="toggle-theme">${ui.theme === "dark" ? "Giao diện sáng" : "Giao diện tối"}</button>
+    ${renderThemeControl(ui.theme)}
   </div>`;
 }
 
 export function renderLoginTopbar(m) {
   return `<span class="brand">DKTC_NEU</span>
-    <button type="button" class="btn ghost xs" data-act="toggle-theme">${m.ui.theme === "dark" ? "Giao diện sáng" : "Giao diện tối"}</button>`;
+    ${renderThemeControl(m.ui.theme)}`;
 }
 
 function alertActions(a, m) {
@@ -116,11 +120,20 @@ function alertActions(a, m) {
 }
 
 export function renderAlerts(m) {
-  return (m.s.alerts || [])
-    .map((a) => `
+  const rows = [];
+  if (m.store.conn !== "connected") {
+    rows.push(`
+    <div class="alert-row callout red" role="alert">
+      <div class="alert-row-text"><strong>Mất kết nối tới ứng dụng</strong><span class="alert-msg">Đang tự động nối lại để tiếp tục nhận cập nhật trực tiếp…</span></div>
+    </div>`);
+  }
+  for (const a of m.s.alerts || []) {
+    rows.push(`
     <div class="alert-row callout ${a.severity === "critical" ? "red" : "yellow"}" role="${a.severity === "critical" ? "alert" : "status"}">
       <div class="alert-row-text"><strong>${h(a.title)}</strong><span class="alert-msg" title="${h(a.message)}">${h(a.message)}</span></div>
       <div class="alert-row-actions">${alertActions(a, m)}</div>
-    </div>`)
-    .join("");
+    </div>`);
+  }
+  return rows.join("");
 }
+

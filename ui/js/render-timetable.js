@@ -1,8 +1,18 @@
-import { DAYS, PERIOD_TIMES, dayLabel, formatWeeksCompact, intersectNums } from "./schedule.js";
-import { classSuffix, h, seatMeta, shortCid } from "./model.js";
+import {
+  DAYS,
+  MAX_GRID_PERIOD,
+  PERIODS,
+  PERIOD_SCHEDULE,
+  SESSION_BREAKS,
+  dayLabel,
+  formatWeeksCompact,
+  gdtcShiftForSlot,
+  intersectNums,
+  periodTimeRange,
+  slotOutOfRange,
+} from "./schedule.js";
+import { classConflicts, classSuffix, h, isConflictFree, seatMeta, shortCid } from "./model.js";
 
-const PERIODS = Array.from({ length: 14 }, (_, i) => i + 1);
-const SESSION_BREAKS = new Set([6, 11]);
 const KIND_ORDER = { done: 0, held: 0, registered: 0, primary: 1, backup: 2 };
 
 /** Which classes go on the grid, and which backups stay hidden behind a corner marker. */
@@ -48,7 +58,9 @@ function toPieces(blocks, week) {
     if (!b.cls.parse_ok) continue;
     for (const slot of b.cls.slots || []) {
       if (week !== "all" && !slot.weeks.includes(week)) continue;
+      if (slotOutOfRange(slot)) continue;
       const ps = [...slot.periods].sort((a, c) => a - c);
+      if (ps[0] < 1 || ps[ps.length - 1] > MAX_GRID_PERIOD) continue;
       out.push({ b, slot, day: slot.day, p0: ps[0], p1: ps[ps.length - 1], conflicts: [] });
     }
   }
@@ -134,16 +146,33 @@ function blockHtml(pc, lane, m, focus) {
     backup: "is-backup",
   }[b.kind];
   const tag = tagFor(pc);
+  const gdtc = gdtcShiftForSlot(cls, slot);
+  if (gdtc && !gdtc.known) {
+    tag.text = `${tag.text} Ca?`;
+    if (tag.tone !== "danger") tag.tone = "warn";
+  }
   const conflictWeeks = [...new Set(pc.conflicts.flatMap((c) => c.weeks))].sort((a, c) => a - c);
   const partial = pc.p0 !== lane.lo || pc.p1 !== lane.hi ? `t${pc.p0}-${pc.p1} ` : "";
   const weeksLabel = h(partial + formatWeeksCompact(conflictWeeks.length ? conflictWeeks : slot.weeks));
   const label = conflictWeeks.length ? `<span class="tt-wk-pre">Trùng </span>${weeksLabel}` : weeksLabel;
   const focused = b.item && b.item.id === focus;
+  const timeRange = periodTimeRange(slot.periods);
+  const slotTimeDesc = gdtc?.known
+    ? `Ca ${gdtc.shift} GDTC (${gdtc.start}–${gdtc.end}, tiết ${pc.p0}-${pc.p1})`
+    : gdtc
+      ? `tiết ${pc.p0}-${pc.p1} (ca GDTC chưa nhận diện được)`
+      : `tiết ${pc.p0}-${pc.p1}${timeRange ? ` (${timeRange})` : ""}`;
+  const subText = gdtc?.known
+    ? `Ca ${gdtc.shift} · ${gdtc.start}–${gdtc.end} · ${slot.room}`
+    : gdtc
+      ? `Ca GDTC chưa rõ · ${slot.room}`
+      : `${classSuffix(cls.class_id)} · ${slot.room}`;
   const lines = [
     `${cls.course_name} · ${cls.class_id}`,
-    `${dayLabel(slot.day)}, tiết ${pc.p0}-${pc.p1}, tuần ${formatWeeksCompact(slot.weeks).slice(1)}, ${slot.room}`,
+    `${dayLabel(slot.day)}, ${slotTimeDesc}, tuần ${formatWeeksCompact(slot.weeks).slice(1)}, ${slot.room}`,
     `Ghế: ${sm.title}`,
     b.item ? who(pc) : "Đã đăng ký trên portal, không thuộc lịch chính",
+    ...(gdtc && !gdtc.known ? ["Cảnh báo: Ca GDTC chưa nhận diện được."] : []),
     ...pc.conflicts.map((c) => `Trùng với ${who(c.other)}, tuần ${formatWeeksCompact(c.weeks).slice(1)}`),
   ];
   const attrs = [
@@ -161,7 +190,7 @@ function blockHtml(pc, lane, m, focus) {
   return `<button type="button" class="${classes.join(" ")}" ${attrs} title="${h(lines.join("\n"))}">
     <span class="tt-block-top"><span class="tt-block-tag ${tag.tone}">${h(tag.text)}</span><span class="tt-block-title">${h(cls.course_name)}</span></span>
     <span class="tt-block-meta"><span class="tt-wk${conflictWeeks.length ? " conflict" : ""}">${label}</span><span class="tt-seat seat-${sm.tone}">${h(sm.short)}</span></span>
-    <span class="tt-block-sub">${h(classSuffix(cls.class_id))} · ${h(slot.room)}</span>
+    <span class="tt-block-sub">${h(subText)}</span>
   </button>`;
 }
 
@@ -193,7 +222,11 @@ export function renderTimetable(m) {
   const lanes = clustersByDay(pieces);
 
   const busyDays = new Set();
-  for (const c of [...store.classes, ...m.registered]) for (const s of c.slots || []) busyDays.add(s.day);
+  for (const c of [...store.classes, ...m.registered]) {
+    for (const s of c.slots || []) {
+      if (!slotOutOfRange(s)) busyDays.add(s.day);
+    }
+  }
   const colOf = new Map(DAYS.map((d, i) => [d.id, i + 2]));
   const cols = DAYS.map((d) => (busyDays.has(d.id) ? "minmax(84px, 1fr)" : "minmax(34px, 0.3fr)")).join(" ");
 
@@ -209,11 +242,14 @@ export function renderTimetable(m) {
   const cells = [];
   for (const p of PERIODS) {
     const brk = SESSION_BREAKS.has(p) ? " session-break" : "";
-    cells.push(`<div class="tt-period${brk}" style="grid-row:${p + 1}">${p}<small>${PERIOD_TIMES[p]}</small></div>`);
+    const t = PERIOD_SCHEDULE[p];
+    cells.push(
+      `<div class="tt-period${brk}" style="grid-row:${p + 1}" title="Tiết ${p} · ${h(t.start)}–${h(t.end)}"><span class="tt-p-num">${p}</span><small>${h(t.start)}</small><small>${h(t.end)}</small></div>`,
+    );
     for (const d of DAYS) {
       const first = p === 1 && d.id === 2;
       cells.push(
-        `<button type="button" class="tt-cell${brk}${busyDays.has(d.id) ? "" : " is-empty-day"}" style="grid-column:${colOf.get(d.id)};grid-row:${p + 1}" data-act="open-slot" data-day="${d.id}" data-period="${p}" tabindex="${first ? 0 : -1}" aria-label="${h(d.label)}, tiết ${p}: xem các lớp học vào ca này"></button>`,
+        `<button type="button" class="tt-cell${brk}${busyDays.has(d.id) ? "" : " is-empty-day"}" style="grid-column:${colOf.get(d.id)};grid-row:${p + 1}" data-act="open-slot" data-day="${d.id}" data-period="${p}" tabindex="${first ? 0 : -1}" aria-label="${h(d.label)}, tiết ${p} (${h(t.start)}–${h(t.end)}): xem các lớp học vào ca này"></button>`,
       );
     }
   }
@@ -234,10 +270,52 @@ export function renderTimetable(m) {
     ? `<div class="tt-sel" style="grid-column:${colOf.get(sel.day)};grid-row:${sel.period + 1}" aria-hidden="true"></div>`
     : "";
 
+  let previewHtml = "";
+  const previewCls = ui.picker && ui.previewClassId ? m.classById.get(ui.previewClassId) : null;
+  if (previewCls && previewCls.parse_ok) {
+    const forItem = ui.picker.forItemId ? m.itemById(ui.picker.forItemId) : null;
+    const ctx = !m.itemOf(previewCls.class_id) && forItem ? { itemId: forItem.id } : {};
+    const pConfs = classConflicts(m, previewCls, ctx);
+    const hasConflict = !isConflictFree(m, previewCls, ctx);
+    const warnText = pConfs.some((c) => c.kind === "vs_registered" || c.kind === "vs_primary")
+      ? "Trùng lịch"
+      : pConfs.some((c) => c.kind === "same_course")
+        ? "Trùng môn"
+        : "Chưa kiểm được";
+    previewHtml = (previewCls.slots || [])
+      .filter((s) => (week === "all" || s.weeks.includes(week)) && !slotOutOfRange(s) && colOf.has(s.day))
+      .map((s) => {
+        const ps = [...s.periods].sort((a, c) => a - c);
+        const p0 = ps[0];
+        const p1 = ps[ps.length - 1];
+        return `<div class="tt-preview${hasConflict ? " is-conflict" : ""}" data-preview-class="${h(previewCls.class_id)}" style="grid-column:${colOf.get(s.day)};grid-row:${p0 + 1} / ${p1 + 2}" aria-hidden="true">
+          <span class="tt-preview-head"><span class="tt-preview-title">${h(previewCls.course_name)}</span>${hasConflict ? `<span class="tt-preview-warn">${h(warnText)}</span>` : ""}</span>
+          <span class="tt-preview-sub">${h(shortCid(previewCls.class_id))} · ${h(formatWeeksCompact(s.weeks))}</span>
+        </div>`;
+      })
+      .join("");
+  }
+
   const weeks = weekOptions(store.classes);
-  const unparsed = store.classes.filter((c) => !c.parse_ok);
+  const allKnown = [...m.classById.values()];
+  const unparsed = allKnown.filter((c) => !c.parse_ok);
+  const outside = allKnown.filter((c) => c.parse_ok && (c.slots || []).some(slotOutOfRange));
+  const gdtcUnknown = allKnown.filter((c) => c.parse_ok && (c.slots || []).some((s) => gdtcShiftForSlot(c, s)?.known === false));
   const anyHidden = hidden.length > 0;
   const focusItem = focus ? m.itemById(focus) : null;
+
+  const chipStrip = (items, cls, title, heading, act) => {
+    if (!items.length) return "";
+    return `<div class="unparsed-strip ${cls}" role="note" title="${h(title)}">
+      <strong>${h(heading)} (${items.length})</strong>
+      ${items
+        .map((c) => {
+          const ref = m.itemOf(c.class_id);
+          return `<button type="button" class="unparsed-chip" data-act="${act}" title="${h(c.schedule_raw)}">${ref ? `<span class="mono">#${ref.item.position + 1}</span>` : ""}${h(c.course_name)} <span class="mono">${h(shortCid(c.class_id))}</span></button>`;
+        })
+        .join("")}
+    </div>`;
+  };
 
   return `
   <div class="pane-bar">
@@ -252,8 +330,8 @@ export function renderTimetable(m) {
     </div>
   </div>
   <div class="grid-scroll" data-scroll-key="grid">
-    <div class="tt-grid" style="grid-template-columns:48px ${cols}">
-      ${head}${cells.join("")}${lanes.map((l) => laneHtml(l, colOf.get(l.day), m, focus)).join("")}${marks.join("")}${selHtml}
+    <div class="tt-grid" style="grid-template-columns:52px ${cols}">
+      ${head}${cells.join("")}${lanes.map((l) => laneHtml(l, colOf.get(l.day), m, focus)).join("")}${marks.join("")}${selHtml}${previewHtml}
     </div>
   </div>
   <div class="grid-foot">
@@ -265,15 +343,8 @@ export function renderTimetable(m) {
       <span class="legend-item"><span class="swatch conflict"></span>Trùng tuần</span>
       ${anyHidden && !ui.showAllBackups ? `<span class="legend-item" title="Ô có lớp dự phòng đang ẩn"><span class="swatch corner"></span>DP ẩn</span>` : ""}
     </div>
-  ${unparsed.length ? `
-  <div class="unparsed-strip" role="note" title="Không xếp được lên lưới và luôn bị coi là có thể trùng">
-    <strong>Lịch không đọc được (${unparsed.length})</strong>
-    ${unparsed
-      .map((c) => {
-        const ref = m.itemOf(c.class_id);
-        return `<button type="button" class="unparsed-chip" data-act="open-unparsed" title="${h(c.schedule_raw)}">${ref ? `<span class="mono">#${ref.item.position + 1}</span>` : ""}${h(c.course_name)} <span class="mono">${h(shortCid(c.class_id))}</span></button>`;
-      })
-      .join("")}
-  </div>` : ""}
+    ${chipStrip(unparsed, "", "Không xếp được lên lưới và luôn bị coi là có thể trùng", "Lịch không đọc được", "open-unparsed")}
+    ${chipStrip(outside, "outside-strip", "Lớp có tiết ngoài khung 1–9 nên không hiện trên lưới tuần, vẫn giữ đầy đủ để bạn xem và chọn", "Ngoài khung 1–9", "open-outside")}
+    ${chipStrip(gdtcUnknown, "outside-strip gdtc-unknown-strip", "Ca GDTC chưa nhận diện được từ dữ liệu tiết; vẫn giữ lớp để bạn kiểm tra", "Ca GDTC chưa rõ", "open-gdtc-unknown")}
   </div>`;
 }

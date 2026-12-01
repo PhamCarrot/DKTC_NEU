@@ -6,7 +6,7 @@
 
 import { createApi } from "./api.js";
 import { requestRender, resumeRender, setRenderer, store, suspendRender, toast } from "./store.js";
-import { ageText, buildModel, shortCid } from "./model.js";
+import { ageText, buildModel, creditScheduleMeta, shortCid } from "./model.js";
 import { createActions } from "./actions.js";
 import { actionLabel } from "./schedule.js";
 import { renderAlerts, renderLoginTopbar, renderSidebar } from "./render-header.js";
@@ -17,6 +17,7 @@ import { renderLogin, setupStep } from "./render-login.js";
 import { renderDrawer, renderModal, renderToasts } from "./render-overlays.js";
 
 const api = createApi();
+store.api = api;
 const ui = store.ui;
 
 const appEl = document.getElementById("app");
@@ -30,7 +31,7 @@ const $ = (id) => document.getElementById(id);
 const lastHtml = new WeakMap();
 let generation = 0;
 
-const KEY_ATTRS = ["act", "item", "class", "tab", "idx", "mode", "day", "period", "state", "outcome", "type"];
+const KEY_ATTRS = ["act", "item", "class", "tab", "idx", "mode", "theme", "scenario", "day", "period", "state", "outcome", "type"];
 
 function focusKey(el) {
   if (!el || el === document.body) return null;
@@ -117,6 +118,11 @@ function render() {
     patch($("r-main"), renderLogin(m));
   } else {
     ensureSkeleton("app");
+    const mainEl = $("r-main");
+    if (mainEl) {
+      mainEl.setAttribute("role", "tabpanel");
+      mainEl.setAttribute("aria-labelledby", `tab-${ui.tab}`);
+    }
     patch($("r-side"), renderSidebar(m));
     patch($("r-alerts"), renderAlerts(m));
     if (ui.tab === "plan") {
@@ -149,6 +155,11 @@ function afterRender() {
     ui.scrollToItem = null;
     row?.scrollIntoView({ block: "nearest" });
   }
+  if (ui.focusSelector) {
+    const target = document.querySelector(ui.focusSelector);
+    ui.focusSelector = null;
+    target?.focus({ preventScroll: true });
+  }
   tickAges();
 }
 
@@ -175,7 +186,22 @@ function tickAges(root = document) {
     if ("hideFresh" in el.dataset) el.hidden = !a.stale;
   }
 }
-setInterval(() => tickAges(), 1000);
+let lastCreditSemKey = null;
+let lastCreditPhase = null;
+setInterval(() => {
+  tickAges();
+  const semKey = store.server?.semester?.semester_key || null;
+  if (semKey) {
+    const phase = creditScheduleMeta(store.server).phase;
+    if (semKey === lastCreditSemKey && lastCreditPhase && lastCreditPhase !== phase) {
+      lastCreditPhase = phase;
+      requestRender();
+    } else {
+      lastCreditSemKey = semKey;
+      lastCreditPhase = phase;
+    }
+  }
+}, 1000);
 
 // --- Server state ---------------------------------------------------------------------
 
@@ -196,6 +222,9 @@ function pruneUi() {
   if (ui.selectedItemId && !has(ui.selectedItemId)) ui.selectedItemId = null;
   if (ui.hoverItemId && !has(ui.hoverItemId)) ui.hoverItemId = null;
   if (ui.picker?.forItemId && !has(ui.picker.forItemId)) ui.picker.forItemId = null;
+  if (!ui.picker || (ui.previewClassId && !store.classes.some((c) => c.class_id === ui.previewClassId))) {
+    ui.previewClassId = null;
+  }
 }
 
 async function resync() {
@@ -347,15 +376,59 @@ function setHover(id) {
   requestRender();
 }
 
+function setPreview(classId) {
+  const cls = classId
+    ? store.classes.find((c) => c.class_id === classId) || store.server?.registered?.find((c) => c.class_id === classId)
+    : null;
+  const next = cls?.parse_ok ? cls.class_id : null;
+  if (next === ui.previewClassId) return;
+  ui.previewClassId = next;
+  if (!store.server || setupStep(store.server) || ui.tab !== "plan") return;
+  const tt = $("r-tt");
+  if (!tt) return;
+  patch(tt, renderTimetable(buildModel(store)));
+  tickAges(tt);
+}
+
 document.addEventListener("mouseover", (e) => {
   if (ui.dragId) return;
+  if (ui.picker) {
+    const pickerItem = e.target.closest?.(".picker-item[data-class]");
+    if (pickerItem) {
+      setPreview(pickerItem.dataset.class);
+      return;
+    }
+  }
   const host = e.target.closest?.(".plan-row, .tt-block");
   setHover(host?.dataset.item || null);
 });
 
+document.addEventListener("mouseout", (e) => {
+  if (!ui.picker || !ui.previewClassId) return;
+  const fromItem = e.target.closest?.(".picker-item[data-class]");
+  if (fromItem && !e.relatedTarget?.closest?.(".picker-item[data-class]")) {
+    setPreview(null);
+  }
+});
+
 document.addEventListener("focusin", (e) => {
+  if (ui.picker) {
+    const pickerItem = e.target.closest?.(".picker-item[data-class]");
+    if (pickerItem) {
+      setPreview(pickerItem.dataset.class);
+      return;
+    }
+  }
   const row = e.target.closest?.(".plan-row");
   if (row) setHover(row.dataset.item);
+});
+
+document.addEventListener("focusout", (e) => {
+  if (!ui.picker || !ui.previewClassId) return;
+  const fromItem = e.target.closest?.(".picker-item[data-class]");
+  if (fromItem && !e.relatedTarget?.closest?.(".picker-item[data-class]")) {
+    setPreview(null);
+  }
 });
 
 // --- Keyboard -------------------------------------------------------------------------
@@ -400,6 +473,7 @@ document.addEventListener("keydown", (e) => {
     if (ui.modal) closeModal();
     else if (ui.picker) {
       ui.picker = null;
+      ui.previewClassId = null;
       requestRender();
     } else if (ui.selectedItemId && !typing) selectItem(null, { scroll: false });
     return;
@@ -409,6 +483,28 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (ui.modal || typing) return;
+  if (t.matches?.('.side-nav [role="tab"]') && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+    e.preventDefault();
+    const order = ["plan", "catalog", "log", "settings"];
+    const cur = Math.max(0, order.indexOf(t.dataset.tab));
+    const idx =
+      e.key === "Home"
+        ? 0
+        : e.key === "End"
+          ? order.length - 1
+          : (cur + (e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1) + order.length) % order.length;
+    const nextTab = order[idx];
+    ui.focusSelector = `#tab-${nextTab}`;
+    ACTIONS.tab({ dataset: { tab: nextTab } });
+    return;
+  }
+  if (t.closest?.(".theme-toggle") && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    e.preventDefault();
+    const next = ui.theme === "dark" ? "light" : "dark";
+    ui.focusSelector = `.theme-toggle [data-theme="${next}"]`;
+    ACTIONS["set-theme"]({ dataset: { theme: next } });
+    return;
+  }
   if (t.classList?.contains("tt-cell") && e.key.startsWith("Arrow")) {
     e.preventDefault();
     moveCellFocus(t, e.key);

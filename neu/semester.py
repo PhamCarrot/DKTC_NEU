@@ -39,7 +39,7 @@ def plan_semester_key(year_study, term_id) -> str | None:
 
 
 def _explicit_false(payload: dict, flags) -> list[str]:
-    return [f for f in flags if payload.get(f) is False]
+    return [f for f in flags if payload.get(f) is not None and not payload.get(f)]
 
 
 class GateTracker:
@@ -55,33 +55,47 @@ class GateTracker:
         self.last_payload: dict | None = None
         self.last_live_at: float | None = None
         self.open_turn: str | None = None
+        self.open_semester: str | None = None
         self.latched: str | None = None
         self.change_details: dict | None = None
         self._last_status: str | None = None
 
     def observe(self, *, http_status: int | None, payload: dict | None = None, error: str | None = None,
-                plan_semester: str | None = None) -> dict:
+                plan_semester: str | None = None, has_unconfirmed: bool = False) -> dict:
         now = self._clock()
         with self._lock:
             previous = self._last_status
             self.last_observed_at = now
             self.last_http = http_status
             latched_now = False
+            turn_rollover = None
             if error is not None:
                 self.last_kind, self.last_error = "error", str(error)[:240]
             elif http_status == 204:
                 self.last_kind, self.last_error, self.last_payload = "empty", None, None
                 self.open_turn = None
+                self.open_semester = None
             elif http_status == 200 and isinstance(payload, dict) and payload_key(payload):
                 self.last_kind, self.last_error, self.last_payload = "live", None, dict(payload)
                 self.last_live_at = now
                 turn = str(payload.get(adapter.F_QUOTA_TURN_ID)).strip()
+                q_sem = plan_semester_key(payload.get(adapter.F_QUOTA_YEAR), payload.get(adapter.F_QUOTA_TERM))
                 if self.open_turn is not None and turn != self.open_turn and self.latched is None:
-                    self.latched = "turn_changed"
-                    self.change_details = {"from_turn": self.open_turn, "to_turn": turn, "ts": now}
-                    latched_now = True
+                    if (plan_semester is not None and q_sem == plan_semester
+                            and (self.open_semester is None or q_sem == self.open_semester)
+                            and not has_unconfirmed):
+                        turn_rollover = {"from_turn": self.open_turn, "to_turn": turn, "ts": now}
+                        self.open_turn = turn
+                        self.open_semester = q_sem
+                    else:
+                        self.latched = "turn_changed"
+                        self.change_details = {"from_turn": self.open_turn, "to_turn": turn, "ts": now}
+                        latched_now = True
+                elif self.open_turn == turn and self.latched is None:
+                    self.open_semester = q_sem
                 if self.open_turn is None:
                     self.open_turn = turn
+                    self.open_semester = q_sem
             else:
                 self.last_kind = "invalid"
                 self.last_error = f"quota HTTP {http_status} không hợp lệ hoặc thiếu IdDot/YearStudy/TermID"
@@ -89,7 +103,8 @@ class GateTracker:
             status = self._status(plan_semester, now)["status"]
             self._last_status = status
             return {"status": status, "previous": previous, "changed": status != previous,
-                    "opened": status == "open" and previous != "open", "latched_now": latched_now}
+                    "opened": status == "open" and previous != "open", "latched_now": latched_now,
+                    "turn_rollover": turn_rollover}
 
     def acknowledge(self) -> None:
         with self._lock:
@@ -97,6 +112,8 @@ class GateTracker:
             self.change_details = None
             if self.last_payload:
                 self.open_turn = str(self.last_payload.get(adapter.F_QUOTA_TURN_ID)).strip()
+                self.open_semester = plan_semester_key(self.last_payload.get(adapter.F_QUOTA_YEAR),
+                                                       self.last_payload.get(adapter.F_QUOTA_TERM))
 
     def quota_semester(self) -> str | None:
         with self._lock:
@@ -140,6 +157,9 @@ class GateTracker:
             elif _explicit_false(p, FLAG_REGIST):
                 status = "not_open_yet"
                 reason = f"Có quota đợt {turn} nhưng {', '.join(_explicit_false(p, FLAG_REGIST))} = false."
+            elif p.get("isChanDSSVDK"):
+                status = "not_open_yet"
+                reason = f"Có quota đợt {turn} nhưng đang bật cờ chặn (isChanDSSVDK=true)."
             else:
                 status = "open"
                 reason = f"Cổng đang mở (Đợt {turn} · {p.get(adapter.F_QUOTA_TERM)} {p.get(adapter.F_QUOTA_YEAR)})."
@@ -163,6 +183,7 @@ class GateTracker:
                 "is_insert": p.get("IsInsert"),
                 "is_delete": p.get("IsDelete"),
                 "is_transfer": p.get("IsTranfer"),
+                "is_chan_dssvdk": p.get("isChanDSSVDK"),
                 "begin_date": p.get(adapter.F_QUOTA_BEGIN),
                 "end_date": p.get(adapter.F_QUOTA_END),
                 "last_checked_at": self.last_observed_at,

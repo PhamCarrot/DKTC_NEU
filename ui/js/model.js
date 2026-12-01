@@ -4,14 +4,140 @@
  */
 
 import {
+  classGridWarnings,
   classesOverlap,
   dayLabel,
   escHtml,
   formatPeriodsCompact,
   formatTimeMs,
   formatWeeksCompact,
+  gdtcShiftForSlot,
+  periodTimeRange,
+  slotOutOfRange,
 } from "./schedule.js";
 import { serverNow } from "./store.js";
+
+export const DEFAULT_ROUND1_CAP = 18;
+export const DEFAULT_ROUND2_CAP = 25;
+
+export function parseVnDateTime(localStr) {
+  const s = String(localStr || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return null;
+  const ms = Date.parse(`${s}:00+07:00`);
+  return Number.isFinite(ms) ? ms / 1000 : null;
+}
+
+export function fmtVnDateTime(localStr) {
+  const m = String(localStr || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/);
+  if (!m) return String(localStr || "");
+  return `${m[4]}:${m[5]} ngày ${m[3]}/${m[2]}`;
+}
+
+export function creditScheduleMeta(s, nowSec = serverNow()) {
+  const schedule = s?.credits?.schedule || null;
+  const r1At = schedule?.round1_at || schedule?.round1At || null;
+  const r2At = schedule?.round2_at || schedule?.round2At || null;
+  const round1Ts = r1At ? parseVnDateTime(r1At) : null;
+  const round2Ts = r2At ? parseVnDateTime(r2At) : null;
+  const valid = round1Ts != null && round2Ts != null && round2Ts > round1Ts;
+  if (!valid) {
+    return {
+      valid: false,
+      activeCap: DEFAULT_ROUND1_CAP,
+      round1Cap: DEFAULT_ROUND1_CAP,
+      round2Cap: DEFAULT_ROUND2_CAP,
+      schedule: null,
+      round1Ts: null,
+      round2Ts: null,
+      phase: "default",
+      round1Label: null,
+      round2Label: null,
+    };
+  }
+  const inRound2 = nowSec >= round2Ts;
+  const inRound1 = nowSec >= round1Ts && !inRound2;
+  return {
+    valid: true,
+    activeCap: inRound2 ? DEFAULT_ROUND2_CAP : DEFAULT_ROUND1_CAP,
+    round1Cap: DEFAULT_ROUND1_CAP,
+    round2Cap: DEFAULT_ROUND2_CAP,
+    schedule: { round1At: r1At, round2At: r2At },
+    round1Ts,
+    round2Ts,
+    phase: inRound2 ? "round2" : inRound1 ? "round1" : "before_round1",
+    round1Label: fmtVnDateTime(r1At),
+    round2Label: fmtVnDateTime(r2At),
+  };
+}
+
+export function buildCreditView(s) {
+  const semKey = s?.semester?.semester_key || null;
+  const scheduleMeta = creditScheduleMeta(s);
+  const c = s?.credits || {};
+  const used = c.used ?? null;
+  const planned = Number(c.planned_total) || 0;
+  const serverCap = c.cap ?? null;
+  const cap = serverCap != null && (serverCap === DEFAULT_ROUND2_CAP || c.cap_source === "registered_over_18" || !scheduleMeta.valid)
+    ? serverCap
+    : used != null && used > DEFAULT_ROUND1_CAP
+      ? DEFAULT_ROUND2_CAP
+      : scheduleMeta.activeCap;
+  const usedOver = used != null && used > cap;
+  const plannedOver = planned > cap;
+  const overCap = usedOver || plannedOver;
+  const parts = [used != null ? `${used}/${cap} TC` : `Kế hoạch ${planned}/${cap} TC`];
+  if (used != null && planned !== used) parts.push(`lịch ${planned}`);
+  if (scheduleMeta.valid && scheduleMeta.phase !== "round2" && !overCap) {
+    parts.push(`25 TC từ ${scheduleMeta.round2Label}`);
+  }
+  let warningText = "";
+  if (overCap) {
+    const subj = usedOver ? `Đã ĐK ${used}` : `Lịch ${planned}`;
+    if (cap === DEFAULT_ROUND1_CAP && scheduleMeta.valid) {
+      warningText = `${subj} vượt mức ${DEFAULT_ROUND1_CAP} TC đợt 1 · mở ${DEFAULT_ROUND2_CAP} TC lúc ${scheduleMeta.round2Label}.`;
+    } else if (cap === DEFAULT_ROUND1_CAP) {
+      warningText = `${subj} vượt mức ${DEFAULT_ROUND1_CAP} TC · đặt lịch nếu có đợt ${DEFAULT_ROUND2_CAP} TC.`;
+    } else {
+      warningText = `${subj} vượt mức ${DEFAULT_ROUND2_CAP} TC đợt 2.`;
+    }
+  }
+  return {
+    semKey,
+    used,
+    planned,
+    cap,
+    serverCap: c.cap ?? null,
+    usedOver,
+    plannedOver,
+    overCap,
+    summaryText: parts.join(" · "),
+    warningText,
+    scheduleMeta,
+  };
+}
+
+export function validateCreditSchedule(round1At, round2At) {
+  const r1Str = String(round1At || "").trim();
+  const r2Str = String(round2At || "").trim();
+  if (!r1Str || !r2Str) {
+    return { ok: false, empty: true, message: "Nhập đủ hai mốc ngày giờ theo giờ Việt Nam." };
+  }
+  const r1 = parseVnDateTime(r1Str);
+  const r2 = parseVnDateTime(r2Str);
+  if (r1 == null || r2 == null) {
+    return { ok: false, empty: false, message: "Mốc ngày giờ chưa hợp lệ." };
+  }
+  if (r2 <= r1) {
+    return { ok: false, empty: false, message: "Mốc mở mức 25 tín chỉ phải sau mốc bắt đầu đăng ký." };
+  }
+  return {
+    ok: true,
+    empty: false,
+    round1Ts: r1,
+    round2Ts: r2,
+    summary: `Đợt 1 (18 TC): từ ${fmtVnDateTime(r1Str)} đến trước ${fmtVnDateTime(r2Str)}. Đợt 2 (25 TC): từ ${fmtVnDateTime(r2Str)}.`,
+  };
+}
 
 export const h = escHtml;
 export { formatTimeMs };
@@ -55,14 +181,27 @@ export function classSuffix(cid) {
   return m ? `_${m[1]}` : String(cid || "");
 }
 
-export function slotText(slot) {
-  return `${dayLabel(slot.day)} · ${formatPeriodsCompact(slot.periods)} · ${formatWeeksCompact(slot.weeks)} · ${slot.room}`;
+export function slotText(slot, cls = null) {
+  const gdtc = cls ? gdtcShiftForSlot(cls, slot) : null;
+  let periodPart;
+  if (gdtc?.known) {
+    periodPart = `Ca ${gdtc.shift} GDTC (${gdtc.start}–${gdtc.end} · ${formatPeriodsCompact(slot.periods)})`;
+  } else if (gdtc && !gdtc.known) {
+    periodPart = `${formatPeriodsCompact(slot.periods)} (ca GDTC chưa rõ)`;
+  } else if (slotOutOfRange(slot)) {
+    periodPart = `${formatPeriodsCompact(slot.periods)} (ngoài khung 1–9)`;
+  } else {
+    const range = periodTimeRange(slot.periods);
+    periodPart = range ? `${formatPeriodsCompact(slot.periods)} (${range})` : formatPeriodsCompact(slot.periods);
+  }
+  return `${dayLabel(slot.day)} · ${periodPart} · ${formatWeeksCompact(slot.weeks)} · ${slot.room}`;
 }
 
 export function scheduleText(cls) {
   if (!cls) return "";
   if (!cls.parse_ok) return `Không đọc được: “${cls.schedule_raw}”`;
-  return (cls.slots || []).map(slotText).join("; ");
+  if (!(cls.slots || []).length) return "Không có giờ học cố định";
+  return (cls.slots || []).map((s) => slotText(s, cls)).join("; ");
 }
 
 export function semesterLabel(sem) {
@@ -115,7 +254,7 @@ export function seatMeta(cls) {
 
 export function gateMeta(g) {
   const probe = g?.false_open_probe;
-  if (!g) return { tone: "neutral", text: "Cổng: chưa rõ" };
+  if (!g) return { tone: "neutral", text: "Chưa rõ cổng" };
   if (g.status === "open" && probe?.active) {
     return { tone: "warn", text: `Cổng mở? · thăm dò ${probe.attempts}/${probe.max_attempts}` };
   }
@@ -123,16 +262,16 @@ export function gateMeta(g) {
     case "open":
       return { tone: "ok", text: `Cổng mở · đợt ${g.turn_id}` };
     case "closed":
-      return { tone: "neutral", text: "Cổng đóng (quota 204)" };
+      return { tone: "neutral", text: "Cổng đóng" };
     case "not_open_yet":
-      return { tone: "warn", text: `Có quota đợt ${g.turn_id} · chưa mở` };
+      return { tone: "warn", text: `Đợt ${g.turn_id} · chưa mở` };
     case "unknown":
-      return { tone: "warn", text: "Không đọc được quota" };
+      return { tone: "warn", text: "Không đọc được cổng" };
     case "semester_mismatch":
       return { tone: "danger", text: `Lệch học kỳ · cổng ${g.term_id}` };
     case "turn_changed": {
       const d = g.change_details || {};
-      return { tone: "danger", text: `Đổi đợt ${d.previous_turn_id ?? "?"}→${d.observed_turn_id ?? g.turn_id} · khóa tự động` };
+      return { tone: "danger", text: `Đổi đợt ${d.previous_turn_id ?? "?"}→${d.observed_turn_id ?? g.turn_id}` };
     }
     default:
       return { tone: "neutral", text: `Cổng: ${g.status}` };
@@ -241,8 +380,10 @@ export function buildModel(store) {
     watched,
     live,
     interval,
+    creditView: buildCreditView(s),
     write: { register, drop, transfer },
-    upgradeLocked: !caps.drop_enabled || !caps.transfer_enabled,
+    upgradeLocked: caps.auto_upgrade_enabled === false || !caps.drop_enabled || !caps.transfer_enabled,
+    destructiveAllLocked: !caps.drop_enabled && !caps.transfer_enabled,
     inFlightCourses,
     staleAfter(cls) {
       return cls && watched.has(cls.class_id) ? staleWatched : null;
@@ -277,6 +418,10 @@ export function classConflicts(m, cls, { itemId } = {}) {
   const ownItemId = itemId ?? m.itemOf(cls.class_id)?.item.id ?? null;
   if (!cls.parse_ok) {
     out.push({ tone: "warn", kind: "unparsed", label: "Lịch không đọc được: không kiểm được trùng. Bot tự động sẽ không gửi lớp này." });
+  } else {
+    for (const msg of classGridWarnings(cls)) {
+      out.push({ tone: "warn", kind: "grid_warning", label: msg });
+    }
   }
   for (const rc of m.registered) {
     if (rc.class_id === cls.class_id) continue;
@@ -287,7 +432,7 @@ export function classConflicts(m, cls, { itemId } = {}) {
       continue;
     }
     if (!rc.parse_ok) {
-      if (cls.parse_ok) out.push({ tone: "warn", kind: "unparsed_other", label: `Không kiểm được với ${rc.course_name}: lịch lớp đó không đọc được` });
+      if (cls.parse_ok && (cls.slots || []).length) out.push({ tone: "warn", kind: "unparsed_other", label: `Không kiểm được với ${rc.course_name}: lịch lớp đó không đọc được` });
       continue;
     }
     if (!cls.parse_ok) continue;
@@ -308,6 +453,19 @@ export function classConflicts(m, cls, { itemId } = {}) {
     }
   }
   return out;
+}
+
+export const BLOCKING_CONFLICT_KINDS = new Set([
+  "same_course",
+  "vs_registered",
+  "vs_primary",
+  "unparsed",
+  "unparsed_other",
+]);
+
+export function isConflictFree(m, cls, opts = {}) {
+  if (!cls || !cls.parse_ok) return false;
+  return !classConflicts(m, cls, opts).some((x) => BLOCKING_CONFLICT_KINDS.has(x.kind));
 }
 
 export function itemTitle(item) {

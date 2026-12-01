@@ -4,8 +4,13 @@
  * directly.
  */
 
-import { THEME_KEY, requestRender, store, toast } from "./store.js";
-import { buildModel, shortCid } from "./model.js";
+import {
+  THEME_KEY,
+  requestRender,
+  store,
+  toast,
+} from "./store.js";
+import { buildModel, shortCid, validateCreditSchedule } from "./model.js";
 
 export function createActions({ api, resync, invalidate }) {
   const ui = store.ui;
@@ -45,6 +50,7 @@ export function createActions({ api, resync, invalidate }) {
 
   function openPicker(p) {
     ui.picker = { query: "", onlySeats: false, hideConflicts: false, forItemId: null, ...p, _focused: false };
+    ui.previewClassId = null;
     ui.tab = "plan";
     requestRender();
   }
@@ -199,6 +205,31 @@ export function createActions({ api, resync, invalidate }) {
     requestRender();
   }
 
+  function syncCreditSchedulePreview() {
+    const md = ui.modal;
+    if (!md || md.kind !== "credit-schedule") return;
+    const v = validateCreditSchedule(md.round1At, md.round2At);
+    const box = $("cs-preview");
+    const save = $("cs-save");
+    if (box) {
+      box.className = `precheck-box ${v.ok ? "ok" : v.empty ? "neutral" : "danger"}`;
+      const strong = document.createElement("strong");
+      strong.textContent = v.ok ? "Tóm tắt áp dụng" : "Chưa lưu được";
+      const span = document.createElement("span");
+      span.textContent = v.ok ? v.summary : v.message;
+      box.replaceChildren(strong, span);
+    }
+    if (save) save.disabled = !v.ok;
+  }
+
+  function updateCreditScheduleField(kind, value) {
+    const md = ui.modal;
+    if (!md || md.kind !== "credit-schedule") return;
+    if (kind === "cs-r1") md.round1At = value;
+    else md.round2At = value;
+    syncCreditSchedulePreview();
+  }
+
   function closeModal() {
     if (ui.modal?.phase === "sending") return;
     ui.modal = null;
@@ -213,7 +244,15 @@ export function createActions({ api, resync, invalidate }) {
       ui.tab = el.dataset.tab;
       ui.modal = null;
       ui.picker = ui.tab === "plan" ? ui.picker : null;
+      if (!ui.picker) ui.previewClassId = null;
       if (ui.tab === "log") api.getAttempts().then((r) => { store.attempts = r.attempts; requestRender(); });
+      requestRender();
+    },
+    "set-theme"(el) {
+      const next = el.dataset.theme === "dark" ? "dark" : "light";
+      if (ui.theme === next) return;
+      ui.theme = next;
+      localStorage.setItem(THEME_KEY, ui.theme);
       requestRender();
     },
     "toggle-theme"() {
@@ -242,6 +281,49 @@ export function createActions({ api, resync, invalidate }) {
     "info-gate"() { ui.modal = { kind: "gate" }; requestRender(); },
     "info-bot"() { ui.modal = { kind: "bot" }; requestRender(); },
     "info-credits"() { ui.modal = { kind: "credits" }; requestRender(); },
+    "open-credit-schedule"() {
+      const semKey = store.server?.semester?.semester_key || null;
+      const cur = store.server?.credits?.schedule || null;
+      ui.modal = {
+        kind: "credit-schedule",
+        semKey,
+        round1At: cur?.round1_at || "",
+        round2At: cur?.round2_at || "",
+        hasSaved: !!cur,
+      };
+      requestRender();
+    },
+    "credit-schedule-save"() {
+      const md = ui.modal;
+      if (!md || md.kind !== "credit-schedule") return;
+      const r1 = $("cs-r1")?.value ?? md.round1At;
+      const r2 = $("cs-r2")?.value ?? md.round2At;
+      const v = validateCreditSchedule(r1, r2);
+      if (!v.ok) {
+        md.round1At = r1;
+        md.round2At = r2;
+        syncCreditSchedulePreview();
+        return;
+      }
+      run(async () => {
+        const res = await api.setCreditSchedule({ round1_at: r1, round2_at: r2 });
+        if (res?.credits && store.server) store.server.credits = res.credits;
+        ui.modal = null;
+        toast("ok", "Đã lưu lịch đăng ký 18 → 25 tín chỉ cho học kỳ này.");
+        requestRender();
+      });
+    },
+    "credit-schedule-clear"() {
+      const md = ui.modal;
+      if (!md || md.kind !== "credit-schedule") return;
+      run(async () => {
+        const res = await api.clearCreditSchedule();
+        if (res?.credits && store.server) store.server.credits = res.credits;
+        ui.modal = null;
+        toast("ok", "Đã xóa lịch đăng ký; dùng mức 18 tín chỉ mặc định.");
+        requestRender();
+      });
+    },
     "info-locks"() { ui.modal = { kind: "locks" }; requestRender(); },
     "bot-retry"() {
       ui.modal = null;
@@ -280,9 +362,17 @@ export function createActions({ api, resync, invalidate }) {
         if (item) toast("ok", `Mục #${item.position + 1} tiếp tục canh.`);
       });
     },
+    "resolve-unconfirmed"(el) {
+      const item = itemById(el.dataset.item);
+      run(async () => {
+        await api.resolveUnconfirmed(el.dataset.item, "paused");
+        if (item) toast("ok", `Đã mở khóa mục #${item.position + 1} sang Tạm dừng.`);
+      });
+    },
     "show-item"(el) {
       ui.modal = null;
       ui.picker = null;
+      ui.previewClassId = null;
       selectItem(el.dataset.item);
     },
     "pick-for-item"(el) {
@@ -301,18 +391,22 @@ export function createActions({ api, resync, invalidate }) {
     },
     "open-picker-all"() { openPicker({ mode: "all" }); },
     "open-unparsed"() { openPicker({ mode: "unparsed" }); },
-    "close-drawer"() { ui.picker = null; requestRender(); },
+    "open-outside"() { openPicker({ mode: "outside" }); },
+    "open-gdtc-unknown"() { openPicker({ mode: "gdtc-unknown" }); },
+    "close-drawer"() { ui.picker = null; ui.previewClassId = null; requestRender(); },
     "picker-mode"(el) {
       if (!ui.picker) return;
       const mode = el.dataset.mode;
       if (mode === "slot" && !ui.picker.day) Object.assign(ui.picker, firstSlot(itemById(ui.picker.forItemId)) || {});
       ui.picker.mode = mode;
+      ui.previewClassId = null;
       requestRender();
     },
     "picker-clear-item"() {
       if (!ui.picker) return;
       ui.picker.forItemId = null;
       if (ui.picker.mode === "course") ui.picker.mode = ui.picker.day ? "slot" : "all";
+      ui.previewClassId = null;
       requestRender();
     },
     block(el) {
@@ -506,8 +600,11 @@ export function createActions({ api, resync, invalidate }) {
     },
     "cat-day"(el) { ui.catalog.day = el.value; requestRender(); },
     "cat-seats"(el) { ui.catalog.onlySeats = el.checked; requestRender(); },
-    "picker-seats"(el) { if (ui.picker) { ui.picker.onlySeats = el.checked; requestRender(); } },
-    "picker-noconf"(el) { if (ui.picker) { ui.picker.hideConflicts = el.checked; requestRender(); } },
+    "cat-noconf"(el) { ui.catalog.noConflict = el.checked; requestRender(); },
+    "picker-seats"(el) { if (ui.picker) { ui.picker.onlySeats = el.checked; ui.previewClassId = null; requestRender(); } },
+    "picker-noconf"(el) { if (ui.picker) { ui.picker.hideConflicts = el.checked; ui.previewClassId = null; requestRender(); } },
+    "cs-r1"(el) { updateCreditScheduleField("cs-r1", el.value); },
+    "cs-r2"(el) { updateCreditScheduleField("cs-r2", el.value); },
     "log-action"(el) { ui.log.action = el.value; requestRender(); },
     "swap-to"(el) {
       if (ui.modal?.kind !== "swap") return;
@@ -559,7 +656,10 @@ export function createActions({ api, resync, invalidate }) {
       requestRender();
     } else if (kind === "picker-query" && ui.picker) {
       ui.picker.query = el.value;
+      ui.previewClassId = null;
       requestRender();
+    } else if (kind === "cs-r1" || kind === "cs-r2") {
+      updateCreditScheduleField(kind, el.value);
     }
   });
 
@@ -608,6 +708,8 @@ export function createActions({ api, resync, invalidate }) {
         await resync();
         toast("ok", `Đang soạn lịch cho ${term_id} · ${year_study}. Bấm một ô trên lưới để bắt đầu.`);
       });
+    } else if (kind === "credit-schedule") {
+      ACTIONS["credit-schedule-save"]();
     }
   });
 

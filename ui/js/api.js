@@ -13,8 +13,14 @@ export function readMutationToken() {
   return document.querySelector('meta[name="neu-mutation-token"]')?.content || "";
 }
 
+
+/** Server-sent events of docs/API.md that the UI consumes. */
 const SSE_EVENTS = ["seat", "seat_batch", "attempt", "plan", "gate", "health", "credits", "registered", "alert", "stream_gap"];
 
+/**
+ * HTTP + EventSource adapter for the real backend (Flask, neu/api.py). Every mutating request carries X-NEU-Token; errors become ApiError
+ * with the server's {error, code, details}.
+ */
 export class HttpApi {
   constructor(token) {
     this.token = token;
@@ -136,6 +142,9 @@ export class HttpApi {
   patchPlanItem(itemId, patch) { return this._req("PATCH", `/api/plan/items/${encodeURIComponent(itemId)}`, patch); }
   deletePlanItem(itemId) { return this._req("DELETE", `/api/plan/items/${encodeURIComponent(itemId)}`); }
   resumePlanItem(itemId) { return this._req("POST", `/api/plan/items/${encodeURIComponent(itemId)}/resume`); }
+  resolveUnconfirmed(itemId, resolution = "paused") {
+    return this._req("POST", `/api/plan/items/${encodeURIComponent(itemId)}/resolve-unconfirmed`, { resolution });
+  }
   reorderPlan(itemIds) { return this._req("POST", "/api/plan/order", { item_ids: itemIds }); }
 
   // --- Sync, gate, bot, alerts -----------------------------------------------
@@ -153,12 +162,14 @@ export class HttpApi {
 
   // --- Log, settings, notify -------------------------------------------------
   getAttempts() { return this._req("GET", "/api/attempts"); }
-  /** Refresh the snapshot after a settings change. */
+  /** Settings have no SSE event of their own; ask the UI for a fresh snapshot. */
   async patchSettings(patch) {
     const res = await this._req("PATCH", "/api/settings", patch);
     this._dispatch({ id: null, type: "resync", data: null });
     return res;
   }
+  setCreditSchedule(body) { return this._req("PUT", "/api/credit-schedule", body); }
+  clearCreditSchedule() { return this._req("DELETE", "/api/credit-schedule"); }
   testNotify() { return this._req("POST", "/api/notify/test"); }
 }
 

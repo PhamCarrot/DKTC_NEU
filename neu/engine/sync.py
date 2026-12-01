@@ -88,6 +88,7 @@ class RegisteredSync:
         rtype = row.get("RegistType")
         if not rtype:
             known = self.rt.find_class(cid)
-            rtype = known["regist_type"] if known else None
-        return {"class_id": cid, "course_id": row.get(adapter.F_STUDY_UNIT) or row.get(adapter.F_STUDY_UNIT_ALT),
-                "regist_type": rtype, "credits": row.get(adapter.F_CREDITS), "slots": slots, "parse_ok": ok, "raw": row}
+            rtype = (known["regist_type"] or None) if known else self.rt._option_regist_type(cid)
+        course_id = row.get(adapter.F_STUDY_UNIT) or row.get(adapter.F_STUDY_UNIT_ALT) or row.get(adapter.F_CLASS_ID)
+        return {"class_id": cid, "course_id": course_id, "regist_type": rtype,
+                "credits": row.get(adapter.F_CREDITS), "slots": slots, "parse_ok": ok, "raw": row}

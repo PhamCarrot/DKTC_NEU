@@ -6,12 +6,11 @@ import {
   fmtClock,
   formatTimeMs,
   h,
+  isConflictFree,
   scheduleText,
   seatMeta,
-  semesterLabel,
   shortCid,
 } from "./model.js";
-import { semesterOptions } from "./render-header.js";
 
 // --- Shared bits ---------------------------------------------------------------
 
@@ -33,7 +32,7 @@ export function registerButton(m, cls, { itemId = null, compact = false } = {}) 
   const risky = conflicts.some((c) => c.tone === "danger") || cls.empty === 0;
   const label = compact ? "ĐK ngay" : "Đăng ký ngay";
   const tone = risky ? " warn" : "";
-  const title = reason || (risky ? "Có trùng lịch hoặc hết ghế. Server sẽ được hỏi trước khi gửi." : "Hỏi server (CheckExitsRegist) trước, rồi mới gửi lệnh thật.");
+  const title = reason || (risky ? "Có trùng lịch hoặc hết ghế. Bot sẽ kiểm tra trước khi gửi." : "Hỏi server trước xem lớp còn chỗ, rồi mới gửi lệnh thật.");
   return `<button type="button" class="btn xs${tone}" data-act="register" data-class="${h(cls.class_id)}"${itemId ? ` data-item="${h(itemId)}"` : ""}${reason ? " disabled" : ""} title="${h(title)}">${label}${risky && !reason ? " (rủi ro)" : ""}</button>`;
 }
 
@@ -63,9 +62,10 @@ function registeredSection(m) {
     rs.valid ? `${rs.row_count} dòng hợp lệ` : `không hợp lệ${rs.error ? `: ${rs.error}` : ""}`,
   ].filter(Boolean);
   const total = rows.reduce((sum, c) => sum + (Number(c.credits) || 0), 0);
+  const hideReal = m.destructiveAllLocked;
   const body = rows.length
     ? `<table class="data-table">
-        <thead><tr><th>Mã lớp</th><th>Môn</th><th>Loại</th><th class="num">TC</th><th>Lịch</th><th>Trong lịch chính</th><th class="col-real">Gửi thật</th></tr></thead>
+        <thead><tr><th>Mã lớp</th><th>Môn</th><th>Loại</th><th class="num">TC</th><th>Lịch</th><th>Trong lịch chính</th>${hideReal ? "" : `<th class="col-real">Gửi thật</th>`}</tr></thead>
         <tbody>${rows
           .map((c) => {
             const cls = m.classById.get(c.class_id) || c;
@@ -73,18 +73,18 @@ function registeredSection(m) {
             return `<tr${cls.parse_ok ? "" : ` class="row-unparsed"`}>
               <td class="mono">${h(c.class_id)}</td>
               <td>${h(c.course_name)}</td>
-              <td><span class="type-tag">${h(c.regist_type)}</span></td>
+              <td>${c.regist_type ? `<span class="type-tag">${h(c.regist_type)}</span>` : `<span class="muted">—</span>`}</td>
               <td class="num">${h(c.credits)}</td>
               <td>${h(scheduleText(cls))}</td>
               <td>${planRef(m, c.class_id) || `<span class="muted">ngoài lịch</span>`}</td>
-              <td class="col-real"><span class="action-sep">
+              ${hideReal ? "" : `<td class="col-real"><span class="action-sep">
                 ${lockedButton(m, "swap", cls, "Đổi lớp…", "Đổi lớp (khóa)", ref ? `data-item="${h(ref.item.id)}"` : "")}
                 ${lockedButton(m, "drop", cls, "Hủy lớp…", "Hủy (khóa)", ref ? `data-item="${h(ref.item.id)}"` : "")}
-              </span></td>
+              </span></td>`}
             </tr>`;
           })
           .join("")}</tbody>
-      </table>`
+      </table>${hideReal ? `<p class="section-note muted">Hủy hoặc đổi lớp đã đăng ký làm trực tiếp trên portal.</p>` : ""}`
     : `<p class="section-empty">${rs.valid ? "Portal trả 0 lớp đã đăng ký (đọc hợp lệ khi cổng mở)." : "Chưa đọc được danh sách đã đăng ký, nên không coi là 0 lớp."}</p>`;
   return `
   <section class="section-block">
@@ -109,6 +109,7 @@ function catalogSection(m) {
   const list = store.classes.filter((c) => {
     if (f.type !== "all" && c.regist_type !== f.type) return false;
     if (f.onlySeats && !(c.empty > 0)) return false;
+    if (f.noConflict && !isConflictFree(m, c)) return false;
     if (day && !(c.slots || []).some((s) => s.day === day)) return false;
     if (q && !`${c.class_id} ${c.course_name} ${c.professor} ${c.course_id}`.toLowerCase().includes(q)) return false;
     return true;
@@ -173,6 +174,7 @@ function catalogSection(m) {
         ${DAYS.map((d) => `<option value="${d.id}"${String(f.day) === String(d.id) ? " selected" : ""}>${h(d.label)}</option>`).join("")}
       </select>
       <label class="toggle-inline"><input type="checkbox" id="cat-seats" data-change="cat-seats"${f.onlySeats ? " checked" : ""}> Chỉ lớp còn ghế</label>
+      <label class="toggle-inline"><input type="checkbox" id="cat-noconf" data-change="cat-noconf"${f.noConflict ? " checked" : ""}> Không trùng lịch</label>
     </div>
     ${failed.map((t) => `<div class="inline-note danger">Loại ${h(t.code)} (${h(t.name)}) đọc lỗi: ${h(t.error)}. Các loại khác không bị ảnh hưởng. Bấm Làm mới danh mục để thử lại.</div>`).join("")}
     ${list.length
@@ -283,59 +285,51 @@ export function renderLog(m) {
 
 // --- Settings ------------------------------------------------------------------------
 
-function secretField(id, label, configured, placeholder, help) {
+function secretField(id, label, configured, placeholder) {
   return `<div class="field-col">
-    <label class="field-label" for="${id}">${h(label)}</label>
+    <div class="field-row-head"><label class="field-label" for="${id}">${h(label)}</label><span class="field-help">${configured ? "Đã lưu" : "Chưa cấu hình"}</span></div>
     <div class="secret-row">
       <input id="${id}" class="input" type="password" autocomplete="off" placeholder="${h(configured ? "Đã lưu, nhập để thay" : placeholder)}" data-input="secret" data-key="${id}">
       <button type="button" class="btn" data-act="save-secret" data-key="${id}">Lưu</button>
       ${configured ? `<button type="button" class="btn ghost" data-act="clear-secret" data-key="${id}">Xóa</button>` : ""}
     </div>
-    <span class="field-help">${configured ? "Đang lưu trong Windows Credential Manager. Giá trị cũ không bao giờ được hiển thị lại." : h(help)}</span>
   </div>`;
 }
 
 export function renderSettings(m) {
-  const { s, ui, store } = m;
+  const { s, ui } = m;
   const st = s.settings || {};
   const sess = s.session || {};
-  const caps = s.capabilities || {};
-  const gateOpen = s.gate?.status === "open";
+  const sm = m.creditView.scheduleMeta;
   const perm = typeof Notification === "undefined" ? "unsupported" : Notification.permission;
   const permText = { granted: "đã cho phép", denied: "bị chặn trong trình duyệt", default: "chưa hỏi", unsupported: "trình duyệt không hỗ trợ" }[perm];
   const results = ui.notifyResults;
-  const num = (id, key, val, min, max, label, help) => `<div class="field-row">
-      <div class="field-col"><label class="field-label" for="${id}">${h(label)}</label><span class="field-help">${h(help)}</span></div>
-      <input id="${id}" class="input num-input" type="number" min="${min}" max="${max}" step="1" value="${h(val)}" data-change="setting-num" data-key="${key}">
-    </div>`;
-  const check = (id, key, val, label, help) => `<div class="field-row">
-      <div class="field-col"><label class="field-label" for="${id}">${h(label)}</label><span class="field-help">${h(help)}</span></div>
+  const schedSummary = sm.valid
+    ? `Đợt 1 (18 TC): từ ${sm.round1Label} · Mở 25 TC: từ ${sm.round2Label}`
+    : "Đang dùng mặc định 18 tín chỉ";
+  const check = (id, key, val, label, help = "") => `<div class="field-row">
+      <div class="field-col"><label class="field-label" for="${id}">${h(label)}</label>${help ? `<span class="field-help">${h(help)}</span>` : ""}</div>
       <input id="${id}" type="checkbox" class="check" data-change="setting-bool" data-key="${key}"${val ? " checked" : ""}>
     </div>`;
 
   return `<div class="scroll-view" data-scroll-key="settings">
   <div class="settings-grid">
     <section class="section-block">
-      <div class="section-head"><h2>Phiên và học kỳ</h2></div>
+      <div class="section-head"><h2>Phiên đăng nhập</h2></div>
       <div class="settings-body">
-        <div class="field-row"><div class="field-col"><span class="field-label">Tài khoản</span><span class="field-help">${h(sess.username)} · ${h(sess.full_name)} · mật khẩu lưu trong Windows Credential Manager</span></div>
+        <div class="field-row"><div class="field-col"><span class="field-label">Tài khoản</span><span class="field-help">${h(sess.username)} · ${h(sess.full_name)}</span></div>
           <button type="button" class="btn danger-outline" data-act="logout">Đăng xuất…</button></div>
-        ${(sess.study_programs || []).length > 1 ? `<div class="field-row"><div class="field-col"><label class="field-label" for="set-program">Chương trình đào tạo</label><span class="field-help">Danh mục lớp kéo theo chương trình này.</span></div>
+        ${(sess.study_programs || []).length > 1 ? `<div class="field-row"><label class="field-label" for="set-program">Chương trình đào tạo</label>
           <select id="set-program" class="input" data-change="set-program">${sess.study_programs.map((p) => `<option value="${h(p.id)}"${p.id === sess.active_study_program_id ? " selected" : ""}>${h(p.name)}</option>`).join("")}</select></div>` : ""}
-        <div class="field-row"><div class="field-col"><label class="field-label" for="set-sem">Học kỳ đang soạn</label><span class="field-help">${gateOpen ? "Cổng đang mở nên học kỳ lấy theo quota, không đổi được." : "Khi cổng mở, bot đối chiếu với quota; lệch học kỳ thì khóa lệnh ghi."}</span></div>
-          <select id="set-sem" class="input" data-change="set-semester"${gateOpen ? " disabled" : ""}>${semesterOptions(store.semesters, s.semester)}</select></div>
       </div>
     </section>
 
     <section class="section-block">
-      <div class="section-head"><h2>Tự đăng ký và giới hạn</h2></div>
+      <div class="section-head"><h2>Đăng ký</h2></div>
       <div class="settings-body">
-        <div class="field-row"><div class="field-col"><span class="field-label">Tự đăng ký (công tắc chung)</span><span class="field-help">Bật: bot được gửi lệnh đăng ký thật cho mục ở chế độ Tự động, kể cả lần mở cổng đầu tiên. Tắt có hiệu lực ngay.</span></div>
-          <button type="button" class="btn ghost switch-row${st.auto_register_enabled ? " on" : ""}" data-act="toggle-auto" aria-pressed="${!!st.auto_register_enabled}"><span class="switch-line"><span class="switch" aria-hidden="true"><span class="switch-thumb"></span></span><span class="switch-text">${st.auto_register_enabled ? "BẬT" : "TẮT"}</span></span></button></div>
-        ${num("set-cap", "credit_cap", st.credit_cap, 1, 40, "Trần tín chỉ", "Bot không gửi lệnh làm tổng vượt trần khi biết số đã dùng.")}
-        ${num("set-rps", "max_req_per_sec", st.max_req_per_sec, 1, 10, "Trần request mỗi giây", "Trần cứng tới portal, tối đa 10. Trần động có thể thấp hơn khi portal chậm.")}
-        ${num("set-conc", "gate_concurrency", st.gate_concurrency, 1, 6, "Lệnh song song khi cổng mở", "Số lệnh đăng ký đang bay cùng lúc lúc mở cổng.")}
-        ${check("set-precheck", "precheck_auto", st.precheck_auto, "Hỏi server trước ở đường tự động", "Mặc định tắt để nhanh hơn một lượt gọi. Bật nếu thấy server không tự chặn trùng lịch (H8).")}
+        <div class="field-row"><div class="field-col"><span class="field-label">Lịch đăng ký (18 → 25 tín chỉ)</span><span class="field-help">${h(schedSummary)}</span></div>
+          <button type="button" class="btn" data-act="open-credit-schedule">Lịch đăng ký…</button></div>
+        ${check("set-precheck", "precheck_auto", st.precheck_auto, "Hỏi server trước khi tự đăng ký", "Bật: hỏi server xem lớp còn chỗ trước mỗi lệnh tự động (an toàn hơn nhưng thêm một lượt gọi). Tắt: gửi thẳng để nhanh hơn.")}
       </div>
     </section>
 
@@ -345,29 +339,15 @@ export function renderSettings(m) {
       <div class="settings-body">
         ${check("set-browser", "browser_notify_enabled", st.browser_notify_enabled, "Thông báo trình duyệt", `Quyền: ${permText}.`)}
         ${perm === "default" ? `<div><button type="button" class="btn xs" data-act="notify-permission">Xin quyền thông báo</button></div>` : ""}
-        ${check("set-sound", "sound_enabled", st.sound_enabled, "Âm thanh", "Phát âm báo khi có ghế, đăng ký xong, bị từ chối hoặc mất lớp.")}
-        ${secretField("telegram_bot_token", "Telegram: token bot", st.telegram?.configured, "Dán token từ BotFather", "Chưa cấu hình.")}
+        ${check("set-sound", "sound_enabled", st.sound_enabled, "Âm thanh")}
+        ${secretField("telegram_bot_token", "Telegram: token bot", st.telegram?.configured, "Dán token từ BotFather")}
         <div class="field-row"><div class="field-col"><label class="field-label" for="set-chat">Telegram: chat ID</label><span class="field-help">${st.telegram?.chat_id_masked ? `Đang dùng ${h(st.telegram.chat_id_masked)}` : "Chưa có"}</span></div>
           <input id="set-chat" class="input" type="text" inputmode="numeric" placeholder="Nhập chat ID mới" data-change="setting-chat"></div>
-        ${secretField("discord_webhook_url", "Discord: webhook", st.discord?.configured, "Dán URL webhook", "Chưa cấu hình.")}
+        ${secretField("discord_webhook_url", "Discord: webhook", st.discord?.configured, "Dán URL webhook")}
         ${results ? `<ul class="notify-results">${results.map((r) => `<li class="${r.ok ? "ok" : "fail"}"><strong>${h(r.channel)}</strong>: ${r.ok ? "đã gửi" : "không gửi được"}. ${h(r.detail)}</li>`).join("")}</ul>` : ""}
       </div>
     </section>
-
-    <section class="section-block">
-      <div class="section-head"><h2>Quyền lệnh ghi tới portal</h2><span class="muted">chỉ đọc</span></div>
-      <div class="settings-body">
-        <table class="data-table perm-table">
-          <tbody>
-            <tr><td>Đăng ký</td><td>${caps.register_enabled ? `<span class="badge done">Sẵn sàng</span>` : `<span class="badge paused">Tắt</span>`}</td><td class="muted">${h(m.write.register.ok ? "Cổng đang cho phép." : m.write.register.reason || "")}</td></tr>
-            <tr><td>Hủy lớp (H4)</td><td>${caps.drop_enabled ? `<span class="badge held">Mở</span>` : `<span class="badge paused">Khóa cứng trong code</span>`}</td><td class="muted">Chưa có mẫu request hủy thật.</td></tr>
-            <tr><td>Chuyển lớp (H5)</td><td>${caps.transfer_enabled ? `<span class="badge held">Mở</span>` : `<span class="badge paused">Khóa cứng trong code</span>`}</td><td class="muted">Chưa có mẫu request chuyển lớp thật.</td></tr>
-          </tbody>
-        </table>
-        <p class="field-help">${h(caps.lock_reason || "Trạng thái quyền do backend báo.")} Không có công tắc nào trong giao diện hay trong cài đặt mở được hai quyền này. Trong lúc khóa, “Tự đổi về lớp chính” của từng mục chỉ được lưu sẵn, chưa chạy.</p>
-      </div>
-    </section>
   </div>
-  <p class="settings-foot muted">Học kỳ: ${h(semesterLabel(s.semester))} · Kế hoạch, nhật ký và cài đặt nằm ở server (SQLite). Trình duyệt chỉ nhớ lựa chọn sáng/tối.</p>
+  <p class="settings-foot muted">Kế hoạch, nhật ký và cài đặt lưu trong SQLite trên máy này.</p>
 </div>`;
 }

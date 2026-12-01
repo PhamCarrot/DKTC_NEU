@@ -73,9 +73,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--data-dir", default=str(ROOT / "data"))
     ap.add_argument("--api-base", default=adapter.PORTAL_API_BASE,
-                    help="URL API của cổng đăng ký")
+                    help="mặc định portal thật; trỏ vào simulator để thử: http://127.0.0.1:8799/api/")
     ap.add_argument("--secret-store", choices=("keyring", "memory"), default="keyring",
-                    help="memory: không đọc/ghi Windows Credential Manager")
+                    help="memory: không đọc/ghi Windows Credential Manager (thử với simulator, test)")
+    ap.add_argument("--read-only", action="store_true",
+                    help="chỉ đọc quota, danh mục, ghế và lớp đã đăng ký; không gửi lệnh ghi nào tới portal")
     args = ap.parse_args(argv)
     data_dir = Path(args.data_dir).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -92,12 +94,12 @@ def main(argv: list[str] | None = None) -> int:
     from neu.secrets import KeyringSecretStore, MemorySecretStore
 
     secrets = MemorySecretStore() if args.secret_store == "memory" else KeyringSecretStore()
-    runtime = Runtime(data_dir, api_base=args.api_base, secrets=secrets)
+    runtime = Runtime(data_dir, api_base=args.api_base, secrets=secrets, read_only=args.read_only)
     app = create_app(runtime, ui_dir=ROOT / "ui")
     server = make_server("127.0.0.1", args.port, app, threaded=True)
     runtime.start()
-    logging.getLogger("neu.app").info("DKTC_NEU ở http://127.0.0.1:%d, portal %s, dữ liệu %s",
-                                      args.port, args.api_base, data_dir)
+    logging.getLogger("neu.app").info("DKTC_NEU ở http://127.0.0.1:%d, portal %s, dữ liệu %s%s",
+                                      args.port, args.api_base, data_dir, ", chỉ đọc" if args.read_only else "")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

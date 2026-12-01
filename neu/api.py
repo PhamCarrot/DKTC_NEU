@@ -173,6 +173,13 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
     def resume_item(item_id):
         return jsonify(ok=True, item=rt.resume_item(item_id))
 
+    @app.post("/api/plan/items/<item_id>/resolve-unconfirmed")
+    def resolve_unconfirmed(item_id):
+        b = request.get_json(silent=True) or {}
+        if not isinstance(b, dict):
+            raise ApiError(400, "invalid_body", "Body phải là JSON object.")
+        return jsonify(ok=True, **rt.resolve_unconfirmed(item_id, b))
+
     @app.post("/api/plan/order")
     def order():
         rt.reorder(body().get("item_ids"))
@@ -232,6 +239,14 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
     @app.patch("/api/settings")
     def patch_settings():
         return jsonify(ok=True, settings=rt.patch_settings(body()))
+
+    @app.put("/api/credit-schedule")
+    def put_credit_schedule():
+        return jsonify(ok=True, **rt.set_credit_schedule(body()))
+
+    @app.delete("/api/credit-schedule")
+    def delete_credit_schedule():
+        return jsonify(ok=True, **rt.clear_credit_schedule())
 
     @app.post("/api/notify/test")
     def notify_test():

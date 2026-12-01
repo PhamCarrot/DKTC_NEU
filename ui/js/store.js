@@ -6,6 +6,7 @@
 export const THEME_KEY = "neu-ui-theme";
 
 export const store = {
+  api: null,
   server: null,
   classes: [],
   catalogTypes: [],
@@ -21,15 +22,17 @@ export const store = {
     showAllBackups: false,
     week: "all",
     picker: null,
+    previewClassId: null,
     modal: null,
     toasts: [],
-    catalog: { type: "all", query: "", day: "all", onlySeats: false },
+    catalog: { type: "all", query: "", day: "all", onlySeats: false, noConflict: false },
     log: { outcome: "all", action: "all" },
     login: { step: "credentials", error: null, busy: false, username: "", program: null, year: null, term: null },
     notifyResults: null,
     busy: new Set(),
     armedDelete: null,
     dragId: null,
+    focusSelector: null,
     secrets: {},
   },
 };
@@ -76,7 +79,7 @@ export function serverNow() {
 let toastSeq = 0;
 export function toast(tone, text, ms = 4500) {
   const id = ++toastSeq;
-  store.ui.toasts = [...store.ui.toasts.slice(-2), { id, tone, text }];
+  store.ui.toasts = [...store.ui.toasts.slice(-1), { id, tone, text }];
   requestRender();
   setTimeout(() => {
     store.ui.toasts = store.ui.toasts.filter((t) => t.id !== id);

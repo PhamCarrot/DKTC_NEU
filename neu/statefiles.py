@@ -16,18 +16,6 @@ ALERTS_STATE = ROOT / "state" / "_alerts.json"
 MAX_ALERTS = 50
 
 _ALERT_LOCK = threading.RLock()
-_APPEND_LOCKS_GUARD = threading.Lock()
-_APPEND_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _append_lock_for(path: Path) -> threading.Lock:
-    key = str(path.resolve())
-    with _APPEND_LOCKS_GUARD:
-        lock = _APPEND_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _APPEND_LOCKS[key] = lock
-        return lock
 
 
 def _replace_with_retry(tmpname: str, path: Path) -> None:
@@ -65,29 +53,6 @@ def atomic_write_text(path: Path | str, text: str) -> None:
 def atomic_write_json(path: Path | str, data: Any, *, indent: int | None = None) -> None:
     suffix = "\n" if indent is not None else ""
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=indent) + suffix)
-
-
-def atomic_append_text(path: Path | str, text: str) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = text.encode("utf-8")
-    lock = _append_lock_for(path)
-    with lock:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
-        try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise OSError(f"append write to {path} made no progress")
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def atomic_append_json(path: Path | str, data: Any) -> None:
-    atomic_append_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 def read_text_retry(path: Path | str, *, attempts: int = 30) -> str:

@@ -13,6 +13,9 @@ from neu.engine.budget import (PRIO_CATALOG, PRIO_QUOTA, PRIO_READBACK, PRIO_WAT
                                BudgetBlocked, RequestBudget)
 
 
+READ_ONLY_REASON = "Chế độ chỉ đọc (--read-only): app không gửi lệnh ghi nào tới portal."
+
+
 class PortalError(RuntimeError):
     pass
 
@@ -51,7 +54,7 @@ class PortalResponse:
 def default_priority(endpoint: str) -> int:
     if endpoint in adapter.WRITE_ENDPOINTS:
         return PRIO_WRITE
-    if endpoint in (adapter.EP_REGISTED, adapter.EP_LOGIN, adapter.EP_CHECK_EXITS):
+    if endpoint in (adapter.EP_REGISTED, adapter.EP_LOGIN, adapter.EP_CHECK_EXITS, adapter.EP_CHECK_EXITS_CHANGE):
         return PRIO_READBACK
     if endpoint == adapter.EP_QUOTA:
         return PRIO_QUOTA
@@ -69,7 +72,7 @@ def _retry_after(value) -> float | None:
 
 class PortalClient:
     def __init__(self, api_base: str, budget: RequestBudget, *, timeout: float = 10.0,
-                 transport: httpx.BaseTransport | None = None):
+                 transport: httpx.BaseTransport | None = None, read_only: bool = False):
         base = api_base if api_base.endswith("/") else api_base + "/"
         parts = urlsplit(base)
         host = (parts.hostname or "").lower()
@@ -83,7 +86,9 @@ class PortalClient:
         self.api_base = base
         self.host = host
         self.loopback = loopback
-        self.destructive_locked = adapter.destructive_locked_for(base)
+        self.destructive_manual_locked = adapter.destructive_manual_locked_for(base)
+        self.destructive_auto_locked = adapter.destructive_auto_locked_for(base)
+        self.read_only = bool(read_only)
         self.budget = budget
         self.timeout = float(timeout)
         self._http = httpx.Client(
@@ -91,10 +96,15 @@ class PortalClient:
             transport=transport, limits=httpx.Limits(max_connections=16, max_keepalive_connections=16),
         )
 
+    @property
+    def destructive_locked(self) -> bool:
+        return self.destructive_manual_locked and self.destructive_auto_locked
+
     def close(self) -> None:
         self._http.close()
 
-    def check_allowed(self, method: str, endpoint: str, purpose: str) -> None:
+    def check_allowed(self, method: str, endpoint: str, purpose: str, *, params: dict | None = None,
+                      auto: bool = False) -> None:
         expected = adapter.ALLOWED_ENDPOINTS.get(endpoint)
         if expected is None or expected != method.upper():
             raise PortalNotAllowed(f"endpoint không có trong danh sách cho phép: {method} {endpoint}")
@@ -102,19 +112,30 @@ class PortalClient:
             raise PortalNotAllowed(f"đường đọc không được gọi endpoint ghi: {endpoint}")
         if purpose == "write" and endpoint not in adapter.WRITE_ENDPOINTS:
             raise PortalNotAllowed(f"đường ghi chỉ gọi endpoint ghi: {endpoint}")
-        if endpoint in adapter.DESTRUCTIVE_ENDPOINTS and self.destructive_locked:
-            raise PortalNotAllowed(adapter.DESTRUCTIVE_LOCK_REASON)
+        if self.read_only and endpoint in adapter.WRITE_ENDPOINTS:
+            raise PortalNotAllowed(READ_ONLY_REASON)
+        if adapter.is_destructive_request(endpoint, params):
+            if auto and self.destructive_auto_locked:
+                raise PortalNotAllowed(adapter.DESTRUCTIVE_AUTO_LOCK_REASON)
+            if not auto and self.destructive_manual_locked:
+                raise PortalNotAllowed(adapter.DESTRUCTIVE_MANUAL_LOCK_REASON)
 
     def send(self, method: str, endpoint: str, *, params: dict | None = None, json=None, token: str | None = None,
              purpose: str = "read", priority: int | None = None, timeout: float | None = None,
-             budget_wait: float | None = 15.0, on_sent=None) -> PortalResponse:
+             budget_wait: float | None = 15.0, on_sent=None, pre_send=None, auto: bool = False) -> PortalResponse:
         method = method.upper()
-        self.check_allowed(method, endpoint, purpose)
+        self.check_allowed(method, endpoint, purpose, params=params, auto=auto)
         prio = default_priority(endpoint) if priority is None else priority
         try:
             ticket = self.budget.acquire(prio, timeout=budget_wait)
         except BudgetBlocked as e:
             raise PortalNotSent(e.reason, str(e)) from e
+        try:
+            if pre_send is not None:
+                pre_send()
+        except BaseException:
+            self.budget.release(ticket)
+            raise
         headers = {"Authorization": f"Bearer {token}"} if token else None
         started = time.monotonic()
         sent_at = time.time()
@@ -151,10 +172,9 @@ class PortalSession:
     def __init__(self, client: PortalClient, auth):
         self.client = client
         self.auth = auth
-        self.httpx_shim = _HttpxShim(client)
 
     def token(self) -> str:
-        return self.auth.ensure_token(self.httpx_shim)
+        return self.auth.ensure_token(self.client)
 
     def read(self, method: str, endpoint: str, *, params=None, json=None, priority=None, timeout=None) -> PortalResponse:
         token = self.token()
@@ -164,44 +184,3 @@ class PortalSession:
             resp = self.client.send(method, endpoint, params=params, json=json, token=self.token(),
                                     priority=priority, timeout=timeout)
         return resp
-
-
-class _HttpxShim:
-
-    def __init__(self, client: PortalClient):
-        self.client = client
-
-    def _do(self, method: str, url: str, *, json=None, headers=None, params=None, timeout=None) -> httpx.Response:
-        if not url.startswith(self.client.api_base):
-            raise PortalNotAllowed(f"URL ngoài api_base: {url}")
-        rest = url[len(self.client.api_base):]
-        endpoint, _, query = rest.partition("?")
-        merged = dict(httpx.QueryParams(query))
-        merged.update(params or {})
-        token = None
-        auth_header = (headers or {}).get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[len("Bearer "):]
-        r = self.client.send(method, endpoint, params=merged or None, json=json, token=token, timeout=timeout)
-        hdrs = {k: v for k, v in r.headers.items()
-                if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")}
-        return httpx.Response(r.status, headers=hdrs, content=r.text.encode("utf-8"),
-                              request=httpx.Request(method, url))
-
-    def post(self, url, *, json=None, headers=None, params=None, timeout=None):
-        return self._do("POST", url, json=json, headers=headers, params=params, timeout=timeout)
-
-    def get(self, url, *, headers=None, params=None, timeout=None):
-        return self._do("GET", url, headers=headers, params=params, timeout=timeout)
-
-
-class AuthShim:
-
-    def __init__(self, session: PortalSession):
-        self.session = session
-
-    def ensure_token(self, _client) -> str:
-        return self.session.token()
-
-    def invalidate(self) -> None:
-        self.session.auth.invalidate(self.session.auth._token)

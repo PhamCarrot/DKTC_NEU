@@ -7,9 +7,7 @@ from urllib.parse import urlsplit
 EP_LOGIN = "Authen/Authenticate"
 
 EP_STUDY_PROGRAM_REGIST = "Authen/GetAllStudyProgramRegist"
-EP_STUDY_PROGRAM_REGIST_PLAN = "Authen/GetAllStudyProgramRegistPlan"
 EP_STUDY_TYPES = "Authen/GetAllStudyType"
-EP_EQUIVALENT = "Equivalent/GetAllEquivalent"
 EP_YEAR_TERM = "Schedule/GetAllYearStudyAndTerm"
 
 EP_CATALOG = "Regist/GetAllClassAllowRegist"
@@ -21,6 +19,7 @@ EP_REGISTED = "Regist/GetAllClassRegisted"
 EP_QUOTA = "Regist/GetRegistSemesterCreditQuota"
 
 EP_CHECK_EXITS = "Regist/CheckExitsRegist"
+EP_CHECK_EXITS_CHANGE = "Regist/CheckExitsRegistChange"
 
 EP_REGIST = "Regist/RegistScheduleStudyUnit"
 
@@ -39,14 +38,14 @@ F_CLASS_ID_ALT = "ScheduleStudyUnitAlias"
 F_CLASS_NAME = "CurriculumName"
 F_STUDY_UNIT = "StudyUnitID"
 F_STUDY_UNIT_ALT = "StudyUnitId"
-F_TYPE_NAME = "TypeName"
 F_CREDITS = "Credits"
 F_MAX_STUDENTS = "MaxStudentNumber"
 F_NUM_STUDENTS = "NumberOfStudents"
 F_SEATS_EMPTY = "NumberRegistOfEmpty"
 F_SCHEDULES = "Schedules"
 F_PROFESSOR = "ProfessorName"
-F_IS_REGISTED = "IsRegisted"
+F_NUM_CHILDS = "NumberOfChilds"
+F_PARENT_ID = "ParentID"
 
 F_GROUP_NAME = "CurriculumTypeGroupName"
 F_SELECTION_NAME = "SelectionName"
@@ -55,8 +54,10 @@ F_CURRICULUM_TYPE = "CurriculumType"
 F_NUM_CLASSES = "NumberOfScheduleStudyUnit"
 
 F_REGISTED_ROWS = "Rows"
-F_REGISTED_REVAL = "Reval"
 F_REGISTED_CLASS_ID = "ScheduleStudyUnitID"
+F_REGISTED_PARENT_ID = "ParentScheduleStudyUnitID"
+F_ROW_DELETE = "IsDelete"
+F_ROW_TRANSFER = "IsTranfer"
 
 F_CHK_CONFLICT = "IsConflict"
 F_CHK_FULL = "IsFull"
@@ -67,11 +68,6 @@ F_QUOTA_YEAR = "YearStudy"
 F_QUOTA_TERM = "TermID"
 F_QUOTA_BEGIN = "BeginDate"
 F_QUOTA_END = "EndDate"
-
-F_TYPE_CODE = "LoaiHinh"
-F_TYPE_NAME_DISPLAY = "TenChucNang"
-F_TYPE_ORDER = "ThuTu"
-F_TYPE_MAP_ID = "MapID"
 
 
 REGIST_TYPES: list[dict] = [
@@ -87,6 +83,8 @@ REGIST_TYPES: list[dict] = [
 ]
 
 DEFAULT_REGIST_TYPE = "KH"
+SEARCH_ONLY_TYPES = frozenset({"NCT"})
+CATALOG_TYPES = [t for t in REGIST_TYPES if t["code"] not in SEARCH_ONLY_TYPES]
 
 
 def class_id_of(cls: dict) -> str | None:
@@ -118,13 +116,11 @@ STATIC_HEADERS = {
     "clientid": "dtl",
     "Referer": "https://tinchi.neu.edu.vn/",
     "Origin": "https://tinchi.neu.edu.vn",
+    "User-Agent": "Mozilla/5.0",
 }
 
-EP_TRANSFER = "Regist/TransferScheduleStudyUnit"
-
 ACTION_REGIST = "REGIST"
-ACTION_REMOVE = "REMOVE"
-ACTION_TRANSFER = "TRANSFER"
+ACTION_CHANGE = "CHANGE"
 
 READ_ENDPOINTS = {
     EP_LOGIN: "POST",
@@ -136,25 +132,70 @@ READ_ENDPOINTS = {
     EP_QUOTA: "GET",
     EP_REGISTED: "POST",
     EP_CHECK_EXITS: "POST",
+    EP_CHECK_EXITS_CHANGE: "POST",
 }
-WRITE_ENDPOINTS = {EP_REGIST: "POST", EP_REMOVE: "POST", EP_TRANSFER: "POST"}
+WRITE_ENDPOINTS = {EP_REGIST: "POST", EP_REMOVE: "POST"}
 ALLOWED_ENDPOINTS = {**READ_ENDPOINTS, **WRITE_ENDPOINTS}
 
-REMOVE_TRANSFER_LOCKED_ON_REAL_PORTAL = True
-DESTRUCTIVE_ENDPOINTS = frozenset({EP_REMOVE, EP_TRANSFER})
-DESTRUCTIVE_LOCK_REASON = (
-    "Hủy và chuyển lớp đang khóa cứng trong code cho tới khi ghi được mẫu request thật đầu HK03 (H4, H5)."
+REMOVE_TRANSFER_MANUAL_LOCKED_ON_REAL_PORTAL = True
+REMOVE_TRANSFER_AUTO_LOCKED_ON_REAL_PORTAL = True
+DESTRUCTIVE_ENDPOINTS = frozenset({EP_REMOVE})
+DESTRUCTIVE_MANUAL_LOCK_REASON = (
+    "Hủy và chuyển lớp thao tác tay đang khóa cứng trong code cho tới khi được chủ dự án duyệt mở khóa."
 )
+DESTRUCTIVE_AUTO_LOCK_REASON = (
+    "Hủy và chuyển lớp đường tự động đang khóa cứng trong code cho tới khi có ít nhất một lần hủy và một lần"
+    " chuyển lớp thật thành công trong bảng evidence (thử khi cổng mở lại vào tháng 5 năm sau)."
+)
+DESTRUCTIVE_LOCK_REASON = DESTRUCTIVE_MANUAL_LOCK_REASON
 
 
-def destructive_locked_for(api_base: str) -> bool:
+def is_destructive_request(endpoint: str, params: dict | None = None) -> bool:
+    if endpoint == EP_REMOVE:
+        return True
+    if endpoint == EP_REGIST and str((params or {}).get("Action") or "").upper() == ACTION_CHANGE:
+        return True
+    return False
+
+
+def destructive_manual_locked_for(api_base: str) -> bool:
     host = (urlsplit(api_base).hostname or "").lower()
-    return bool(REMOVE_TRANSFER_LOCKED_ON_REAL_PORTAL) and host not in LOOPBACK_HOSTS
+    return bool(REMOVE_TRANSFER_MANUAL_LOCKED_ON_REAL_PORTAL) and host not in LOOPBACK_HOSTS
+
+
+def destructive_auto_locked_for(api_base: str) -> bool:
+    host = (urlsplit(api_base).hostname or "").lower()
+    return bool(REMOVE_TRANSFER_AUTO_LOCKED_ON_REAL_PORTAL) and host not in LOOPBACK_HOSTS
+
+
+def destructive_locked_for(api_base: str, *, auto: bool = False) -> bool:
+    return destructive_auto_locked_for(api_base) if auto else destructive_manual_locked_for(api_base)
+
+
+def row_allows(row: dict | None, flag: str) -> bool:
+    if not isinstance(row, dict) or flag not in row or row[flag] is None:
+        return True
+    return bool(row[flag])
+
+
+def is_parent_or_child(raw: dict | None) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    childs = raw.get(F_NUM_CHILDS)
+    try:
+        if childs is not None and int(childs) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    for key in (F_PARENT_ID, F_REGISTED_PARENT_ID):
+        if str(raw.get(key) or "").strip():
+            return True
+    return False
 
 
 REJECT_OVER_CREDIT = ("so tin chi da vuot qua",)
 REJECT_ALREADY = ("da dang ky mon hoc nay",)
-REJECT_FULL = ("da du si so", "het cho", "lop da day")
+REJECT_FULL = ("da du si so", "da du so luong", "het cho", "lop da day")
 REJECT_CONFLICT = ("trung lich",)
 HARD_FAILURE_MARKERS_200 = ("khong thanh cong", "that bai")
 SOFT_FAILURE_MARKERS_200 = ("loi",)

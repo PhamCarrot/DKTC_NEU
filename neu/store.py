@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS plan_items (
   created_at REAL, updated_at REAL);
 CREATE TABLE IF NOT EXISTS plan_options (
   item_id TEXT NOT NULL REFERENCES plan_items(id) ON DELETE CASCADE, rank INTEGER NOT NULL,
-  class_id TEXT NOT NULL, course_id TEXT NOT NULL, regist_type TEXT NOT NULL, stopped_reason TEXT,
+  class_id TEXT NOT NULL, course_id TEXT NOT NULL, regist_type TEXT NOT NULL, credits REAL, stopped_reason TEXT,
   tried_after_unknown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (item_id, rank));
 CREATE TABLE IF NOT EXISTS registered (
@@ -131,6 +131,9 @@ class Store:
                 self._quarantine(problem)
         self._w = self._connect()
         self._w.executescript(SCHEMA)
+        cols = {r[1] for r in self._w.execute("PRAGMA table_info(plan_options)")}
+        if "credits" not in cols:
+            self._w.execute("ALTER TABLE plan_options ADD COLUMN credits REAL")
         self.prune()
         self.backup()
 
@@ -330,7 +333,7 @@ class Store:
         return self.query(
             "SELECT k.*, c.name AS course_name, c.credits AS credits, c.group_path AS group_path,"
             " c.is_elective AS is_elective FROM classes k LEFT JOIN courses c ON c.course_id=k.course_id"
-            " AND c.regist_type=k.regist_type AND c.semester_key=k.semester_key WHERE k.semester_key=?"
+            " AND c.regist_type=k.regist_type AND c.semester_key=k.semester_key WHERE k.semester_key=? AND k.regist_type!=''"
             " ORDER BY k.course_id, k.class_id", (semester_key,))
 
     def class_row(self, semester_key: str, class_id: str, regist_type: str | None = None) -> dict | None:
@@ -342,7 +345,7 @@ class Store:
         if regist_type:
             sql += " AND k.regist_type=?"
             params += (regist_type,)
-        return self.query_one(sql + " LIMIT 1", params)
+        return self.query_one(sql + " ORDER BY (k.regist_type = '') ASC LIMIT 1", params)
 
     def record_seat_event(self, class_id: str, semester_key: str, prev, empty, ts: float | None = None) -> None:
         self.execute("INSERT INTO seat_events(ts, class_id, semester_key, prev, empty) VALUES(?,?,?,?,?)",
@@ -384,9 +387,9 @@ class Store:
     def _write_options(c, item_id: str, options: list[dict]) -> None:
         c.execute("DELETE FROM plan_options WHERE item_id=?", (item_id,))
         c.executemany(
-            "INSERT INTO plan_options(item_id, rank, class_id, course_id, regist_type, stopped_reason,"
-            " tried_after_unknown) VALUES(?,?,?,?,?,?,?)",
-            [(item_id, rank, o["class_id"], o["course_id"], o["regist_type"], o.get("stopped_reason"),
+            "INSERT INTO plan_options(item_id, rank, class_id, course_id, regist_type, credits, stopped_reason,"
+            " tried_after_unknown) VALUES(?,?,?,?,?,?,?,?)",
+            [(item_id, rank, o["class_id"], o["course_id"], o["regist_type"], o.get("credits"), o.get("stopped_reason"),
               1 if o.get("tried_after_unknown") else 0) for rank, o in enumerate(options)])
 
     def replace_options(self, item_id: str, options: list[dict]) -> None:

@@ -1,66 +1,70 @@
-# API của app
+# API cục bộ
 
-Giao diện gọi REST API ở `http://127.0.0.1:8788` và nghe SSE tại `GET /api/events`. Route nằm trong
-`neu/api.py`, các hàm gọi tương ứng nằm trong `ui/js/api.js`.
+Backend lắng nghe trên `http://127.0.0.1:8788`, phục vụ REST API dưới tiền tố `/api/*` (định nghĩa tại `neu/api.py`) và luồng sự kiện thời gian thực qua Server-Sent Events (SSE) tại `GET /api/events`. Lớp client chuẩn ở frontend nằm trong `ui/js/api.js`.
 
-## Gửi request
+## Bảo mật và quy ước giao tiếp
 
-- `GET /` trả trang có token của lần chạy hiện tại trong thẻ meta `neu-mutation-token`.
-- Gửi token trong header `X-NEU-Token` với `POST`, `PUT`, `PATCH`, `DELETE`. App chỉ nhận request từ loopback.
-  Với `invalid_token`, giao diện lấy token mới và thử lại một lần.
-- Lỗi trả JSON với `error`, `code` và `details`. Các mốc thời gian dùng Unix giây.
+- **Chỉ nhận kết nối cục bộ:** Server kiểm tra chặt header `Host` và `Origin`/`Referer` (nếu có) thuộc `127.0.0.1` hoặc `localhost`.
+- **Chống CSRF:** Khi tải `GET /`, HTML nhúng token của phiên chạy hiện tại vào `<meta name="neu-mutation-token">`. Mọi request ghi (`POST`, `PUT`, `PATCH`, `DELETE`) bắt buộc gửi kèm header `X-NEU-Token` khớp token này. Khi gặp lỗi `invalid_token` (ví dụ sau khi backend khởi động lại), client đọc lại trang chủ để làm mới token và thử lại một lần.
+- **Định dạng dữ liệu:** Mọi payload dùng JSON UTF-8; các mốc thời gian hệ thống tính theo Unix timestamp (giây); riêng lịch tín chỉ dùng chuỗi giờ Việt Nam (`UTC+7`, `YYYY-MM-DDTHH:MM`). Mọi lỗi trả về dạng `{"error": "<mô tả>", "code": "<mã lỗi>", "details": {...}}`.
 
-## Các route
+## Danh sách Endpoint
 
-| Việc | Route |
+| Nhóm chức năng | Method & Path |
 | --- | --- |
-| Xem phiên và đăng nhập | `GET /api/session`, `POST /api/session`, `DELETE /api/session` |
-| Mở lại đăng nhập, đổi chương trình | `POST /api/session/unlock`, `PUT /api/session/program` |
-| Chọn kỳ | `GET /api/semesters`, `PUT /api/semester` |
-| Tải trạng thái và mở SSE | `GET /api/state`, `GET /api/events` |
-| Xem hoặc làm mới danh mục | `GET /api/classes`, `POST /api/classes/refresh` |
-| Đọc và sửa kế hoạch | `GET /api/plan`, `POST /api/plan/items`, `PATCH /api/plan/items/<id>`, `DELETE /api/plan/items/<id>` |
-| Đổi thứ tự hoặc chạy lại một mục | `POST /api/plan/order`, `POST /api/plan/items/<id>/resume` |
-| Đồng bộ, thử lại hoặc xác nhận đổi đợt | `POST /api/registered/sync`, `POST /api/bot/retry`, `POST /api/gate/acknowledge` |
-| Đọc và xử lý cảnh báo | `GET /api/alerts`, `DELETE /api/alerts/<id>` |
-| Kiểm tra trước, đăng ký, hủy hoặc đổi lớp | `POST /api/actions/precheck`, `POST /api/actions/register`, `POST /api/actions/drop`, `POST /api/actions/swap` |
-| Đọc nhật ký gửi | `GET /api/attempts` |
-| Cài đặt và gửi tin thử | `GET /api/settings`, `PATCH /api/settings`, `POST /api/notify/test` |
+| Phiên đăng nhập | `GET /api/session`, `POST /api/session`, `DELETE /api/session` |
+| Mở khóa đăng nhập / Đổi chương trình | `POST /api/session/unlock`, `PUT /api/session/program` |
+| Học kỳ đang soạn | `GET /api/semesters`, `PUT /api/semester` |
+| Toàn bộ trạng thái & luồng SSE | `GET /api/state`, `GET /api/events` |
+| Danh mục lớp học phần | `GET /api/classes`, `POST /api/classes/refresh` |
+| Kế hoạch đăng ký | `GET /api/plan`, `POST /api/plan/items`, `PATCH /api/plan/items/<id>`, `DELETE /api/plan/items/<id>` |
+| Thứ tự, chạy lại & mở khóa đối soát | `POST /api/plan/order`, `POST /api/plan/items/<id>/resume`, `POST /api/plan/items/<id>/resolve-unconfirmed` |
+| Đồng bộ & vận hành bot | `POST /api/registered/sync`, `POST /api/bot/retry`, `POST /api/gate/acknowledge` |
+| Cảnh báo hệ thống | `GET /api/alerts`, `DELETE /api/alerts/<id>` |
+| Thao tác đăng ký thủ công | `POST /api/actions/precheck`, `POST /api/actions/register`, `POST /api/actions/drop`, `POST /api/actions/swap` |
+| Nhật ký lệnh ghi | `GET /api/attempts` |
+| Cài đặt, lịch tín chỉ & thử thông báo | `GET /api/settings`, `PATCH /api/settings`, `PUT /api/credit-schedule`, `DELETE /api/credit-schedule`, `POST /api/notify/test` |
 
-`/api/state` trả kế hoạch, tín chỉ, danh sách đã đăng ký, cảnh báo và trạng thái cổng. Sau request đăng ký, đọc
-`attempt.outcome` và `reason` để biết kết quả. Hai route hủy và đổi trả `403 capability_locked` với cổng NEU.
-Khi sửa lớp và `mode` cùng request, lỗi `invalid_mode` có thể xảy ra sau khi lớp đã đổi.
+### Ghi chú hành vi quan trọng
 
-## Cài đặt
+- `GET /api/state`: Trả snapshot đầy đủ gồm `session`, `semester`, `capabilities`, `gate`, `health`, `credits`, `registered`, `plan`, `alerts`, `catalog_types`, `attempts` và `last_event_id`.
+- `capabilities`: Gồm các cờ `register_enabled`, `drop_enabled`, `transfer_enabled`, `auto_upgrade_enabled` và `lock_reason`. Trên cổng NEU khi hai hằng số khóa vẫn bật, `/api/actions/drop` và `/api/actions/swap` trả `403 capability_locked`; khi app chạy với `--read-only`, `register_enabled` mang giá trị `false` và mọi lệnh đăng ký tay đều bị chặn ở trạng thái `blocked`.
+- `credits`: Gồm `used`, `cap` (`18` hoặc `25`), `cap_source` (`default`, `schedule_round1`, `schedule_round2`, `registered_over_18`), `schedule` và `planned_total`. Khi người dùng đặt lịch qua `PUT /api/credit-schedule` hoặc cổng báo đã đăng ký trên 18 tín chỉ, trần tự nâng lên `25` và mở lại các mục từng bị dừng do `over_credit`. Với học kỳ chỉ có một mức `25`, đặt `round2_at` ngay sau `round1_at`.
+- Lớp đặc biệt: Các lớp thuộc môn đã bị ẩn khỏi danh mục có thể có `regist_type: null` trong `registered`; mọi lớp có lớp con thực hành/bài tập (`NumberOfChilds > 0` hoặc `ParentID`) bị chặn ở cả `precheck`, đăng ký tay lẫn tự đăng ký. Lỗi `precheck_failed` chỉ báo trạng thái lỗi máy chủ/mạng, không lộ đường dẫn nội bộ của portal.
+- Khi gọi `PATCH /api/plan/items/<id>` đổi cả danh sách lớp lẫn `mode` trong cùng một request, nếu `mode` không hợp lệ (`invalid_mode`) thì danh sách lớp vẫn có thể đã được cập nhật trước đó.
+- `POST /api/plan/items/<id>/resolve-unconfirmed`: Nhận `{"resolution": "paused" | "waiting"}` để người dùng tự giải phóng mục kẹt ở trạng thái `unconfirmed` khi đợt gốc không còn hiệu lực (từ chối `409 turn_still_active` nếu đợt gốc vẫn đang mở).
 
-| Key | Mặc định hoặc giới hạn |
+## Tham số cài đặt (`/api/settings`)
+
+Cài đặt `credit_cap` chỉnh tay đã bị loại bỏ (`PATCH /api/settings` với khóa lạ trả `400 invalid_setting`).
+
+| Khóa cài đặt | Kiểu / Mặc định / Giới hạn |
 | --- | --- |
-| `auto_register_enabled`, `precheck_auto` | Tắt |
-| `credit_cap` | 25, trong khoảng 1–60 |
-| `max_req_per_sec` | 10, trong khoảng 1–10 |
-| `gate_concurrency` | 3, trong khoảng 1–6 |
-| `sound_enabled`, `browser_notify_enabled`, `telegram_enabled`, `discord_enabled` | Bật, Telegram/Discord cần cấu hình riêng |
-| `telegram_chat_id` | `null` khi chưa cấu hình |
-| `telegram_bot_token`, `discord_webhook_url` | Chỉ ghi. Gửi `null` để xóa |
+| `auto_register_enabled` | Boolean, mặc định `false` |
+| `precheck_auto` | Boolean, mặc định `false` (hỏi `CheckExitsRegist` xem lớp còn chỗ trước khi tự gửi) |
+| `max_req_per_sec` | Số nguyên, mặc định `10`, cho phép `1–10` |
+| `gate_concurrency` | Số nguyên, mặc định `3`, cho phép `1–6` |
+| `sound_enabled` | Boolean, mặc định `true` |
+| `browser_notify_enabled` | Boolean, mặc định `true` |
+| `telegram_enabled` | Boolean, mặc định `true` (chỉ gửi khi đã lưu token & chat ID) |
+| `telegram_chat_id` | Chuỗi số hoặc `null` |
+| `discord_enabled` | Boolean, mặc định `true` (chỉ gửi khi đã lưu webhook) |
+| `telegram_bot_token`, `discord_webhook_url` | Trường chỉ ghi (lưu vào Windows Credential Manager / RAM), gửi `null` để xóa |
 
-## SSE và cảnh báo
+## Sự kiện SSE và Cảnh báo bền
 
-SSE gửi `ping` khi kết nối rồi báo thay đổi qua `seat_batch`, `attempt`, `plan`, `gate`, `health`, `credits`,
-`registered` và `alert`. Khi nhận `stream_gap`, giao diện tải lại `GET /api/state`. App có thể nối tiếp từ
-`Last-Event-ID` nếu lịch sử event vẫn còn trong bộ đệm.
+- **Sự kiện SSE (`/api/events`):** Phát `ping` lúc kết nối và định kỳ giữ kết nối; đẩy các thay đổi trạng thái qua `seat_batch`, `attempt`, `plan`, `gate`, `health`, `credits`, `registered` và `alert`. Hỗ trợ khôi phục nối chuỗi qua header/query `Last-Event-ID`; nếu sự kiện bị trôi khỏi bộ đệm vòng, server phát `stream_gap` để frontend gọi lại `GET /api/state`.
+- **Các loại cảnh báo (`alert.kind`):** `db_corrupt`, `circuit_open`, `auth_locked`, `turn_changed`, `semester_mismatch`, `false_open`, `lost_seat`, `unconfirmed_turn_mismatch`.
 
-Các loại cảnh báo gồm `db_corrupt`, `circuit_open`, `auth_locked`, `turn_changed`, `semester_mismatch`,
-`false_open` và `lost_seat`.
+## Bảng mã lỗi HTTP
 
-## Mã lỗi để tra log
-
-| HTTP | Code |
+| HTTP | Giá trị `code` |
 | --- | --- |
-| 400 | `invalid_setting`, `invalid_mode`, `invalid_program`, `invalid_order`, `invalid_limit`, `invalid_body`, `missing_fields`, `duplicate_class`, `confirm_required` |
+| 400 | `invalid_setting`, `invalid_credit_schedule`, `invalid_mode`, `invalid_program`, `invalid_order`, `invalid_limit`, `invalid_body`, `missing_fields`, `duplicate_class`, `confirm_required` |
 | 401 | `not_authenticated`, `invalid_credentials` |
 | 403 | `invalid_token`, `foreign_origin`, `foreign_host`, `capability_locked` |
 | 404, 405 | `not_found`, `item_not_found`, `class_not_found`, `method_not_allowed` |
-| 409 | `setup_incomplete`, `gate_open`, `gate_closed`, `item_locked`, `class_in_other_item`, `held_option_required`, `not_resumable`, `not_dismissible`, `not_registered`, `nothing_to_acknowledge`, `reconcile_pending`, `no_class_object` |
+| 409 | `setup_incomplete`, `gate_open`, `gate_closed`, `item_locked`, `class_in_other_item`, `held_option_required`, `not_resumable`, `not_unconfirmed`, `turn_still_active`, `not_dismissible`, `not_registered`, `nothing_to_acknowledge`, `reconcile_pending`, `no_class_object` |
 | 423 | `auth_locked` |
 | 500, 502 | `internal_error`, `secret_store_failed`, `portal_unreachable`, `precheck_failed` |
 | Khác | `http_error` |

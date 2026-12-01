@@ -16,12 +16,13 @@
   /* Lines */
   --line: rgba(55, 53, 47, 0.09);
   --line-strong: rgba(55, 53, 47, 0.16);
+  --line-session: rgba(55, 53, 47, 0.28);
   --ring: rgba(15, 15, 15, 0.1);         /* inset outline for inputs and buttons */
 
   /* Text */
   --ink: #37352f;
-  --ink-2: rgba(55, 53, 47, 0.65);
-  --ink-3: rgba(55, 53, 47, 0.45);
+  --ink-2: rgba(55, 53, 47, 0.72);
+  --ink-3: rgba(55, 53, 47, 0.58);
   --ink-inverse: #ffffff;
 
   /* Action and focus */
@@ -71,11 +72,12 @@
 
   --line: rgba(255, 255, 255, 0.094);
   --line-strong: rgba(255, 255, 255, 0.16);
+  --line-session: rgba(255, 255, 255, 0.24);
   --ring: rgba(255, 255, 255, 0.13);
 
-  --ink: rgba(255, 255, 255, 0.81);
-  --ink-2: rgba(255, 255, 255, 0.52);
-  --ink-3: rgba(255, 255, 255, 0.36);
+  --ink: rgba(255, 255, 255, 0.87);
+  --ink-2: rgba(255, 255, 255, 0.68);
+  --ink-3: rgba(255, 255, 255, 0.54);
   --ink-inverse: #191919;
 
   --blue: #2383e2;
@@ -119,5 +121,5 @@
   --r-btn: 6px;
   --r-pop: 8px;
 
-  --side-w: 208px;
+  --side-w: 200px;
 }

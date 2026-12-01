@@ -1,4 +1,4 @@
-import { PERIOD_TIMES, actionLabel, dayLabel, outcomeMeta } from "./schedule.js";
+import { PERIOD_TIMES, actionLabel, dayLabel, gdtcShiftForSlot, outcomeMeta, slotOutOfRange } from "./schedule.js";
 import {
   ageSpan,
   ageText,
@@ -8,11 +8,13 @@ import {
   fmtDateTime,
   fmtNum,
   h,
+  isConflictFree,
   scheduleText,
   seatMeta,
   semesterKeyLabel,
   semesterLabel,
   shortCid,
+  validateCreditSchedule,
 } from "./model.js";
 import { serverNow } from "./store.js";
 import { backupSelect, registerButton } from "./render-tabs.js";
@@ -31,6 +33,10 @@ function pickerCandidates(m, p) {
     }
     case "unparsed":
       return all.filter((c) => !c.parse_ok);
+    case "outside":
+      return all.filter((c) => c.parse_ok && (c.slots || []).some(slotOutOfRange));
+    case "gdtc-unknown":
+      return all.filter((c) => c.parse_ok && (c.slots || []).some((s) => gdtcShiftForSlot(c, s)?.known === false));
     default:
       return all;
   }
@@ -57,7 +63,7 @@ function pickerRow(m, cls, p, forItem) {
   } else {
     plan = `<button type="button" class="btn xs primary" data-act="add-item" data-class="${h(cls.class_id)}">Đặt làm mục mới</button>${backupSelect(m, cls, `pk-${cls.class_id}`)}`;
   }
-  return `<div class="picker-item ${rowCls}">
+  return `<div class="picker-item ${rowCls}" data-class="${h(cls.class_id)}">
     <div class="picker-top">
       <span class="plan-course">${h(cls.course_name)}</span>
       <span class="mono">${h(cls.class_id)}</span>
@@ -85,7 +91,7 @@ export function renderDrawer(m) {
   const total = list.length;
   list = list.filter((c) => {
     if (p.onlySeats && !(c.empty > 0)) return false;
-    if (p.hideConflicts && classConflicts(m, c, conflictCtx(m, c, forItem)).some((x) => x.tone === "danger")) return false;
+    if (p.hideConflicts && !isConflictFree(m, c, conflictCtx(m, c, forItem))) return false;
     if (q && !`${c.class_id} ${c.course_name} ${c.professor}`.toLowerCase().includes(q)) return false;
     return true;
   });
@@ -93,24 +99,36 @@ export function renderDrawer(m) {
 
   const title =
     p.mode === "slot"
-      ? `${dayLabel(p.day)} · tiết ${p.period} (${PERIOD_TIMES[p.period]})`
+      ? `${dayLabel(p.day)} · tiết ${p.period}${PERIOD_TIMES[p.period] ? ` (${PERIOD_TIMES[p.period]})` : ""}`
       : p.mode === "course"
         ? `Các lớp của ${forItem?.options[0]?.course_name || "môn"}`
         : p.mode === "unparsed"
           ? "Lớp có lịch không đọc được"
-          : "Tìm trong toàn bộ danh mục";
+          : p.mode === "outside"
+            ? "Lớp có tiết ngoài khung 1–9"
+            : p.mode === "gdtc-unknown"
+              ? "Lớp GDTC chưa rõ ca"
+              : "Tìm trong toàn bộ danh mục";
   const sub =
     p.mode === "slot"
       ? `${total} lớp có buổi học chạm tiết này. Hai lớp cùng ô nhưng không chung tuần nào thì không trùng.`
       : p.mode === "unparsed"
         ? "Không xếp được lên lưới. Đường tự động từ chối các lớp này; đăng ký tay vẫn được nhưng có cảnh báo."
-        : `${total} lớp`;
+        : p.mode === "outside"
+          ? "Có tiết ngoài khung 1–9 nên không hiện trên lưới tuần, vẫn giữ đầy đủ để bạn xem và chọn."
+          : p.mode === "gdtc-unknown"
+            ? "Chưa khớp ca chuẩn 1–4 của GDTC; kiểm tra giờ thực tế trước khi đăng ký."
+            : `${total} lớp`;
   const unparsedCount = m.store.classes.filter((c) => !c.parse_ok).length;
+  const outsideCount = m.store.classes.filter((c) => c.parse_ok && (c.slots || []).some(slotOutOfRange)).length;
+  const gdtcUnknownCount = m.store.classes.filter((c) => c.parse_ok && (c.slots || []).some((s) => gdtcShiftForSlot(c, s)?.known === false)).length;
   const modes = [
     ...(forItem ? [["course", "Cùng môn"]] : []),
     ...(p.day ? [["slot", "Ca này"]] : []),
     ["all", "Tất cả"],
     ...(unparsedCount ? [["unparsed", `Lịch không đọc được (${unparsedCount})`]] : []),
+    ...(outsideCount ? [["outside", `Ngoài 1–9 (${outsideCount})`]] : []),
+    ...(gdtcUnknownCount ? [["gdtc-unknown", `Ca GDTC chưa rõ (${gdtcUnknownCount})`]] : []),
   ];
 
   return `<div class="drawer-overlay">
@@ -130,7 +148,7 @@ export function renderDrawer(m) {
         <label class="sr-only" for="picker-q">Tìm lớp</label>
         <input id="picker-q" class="input sm" type="search" placeholder="Tìm mã lớp, môn, giảng viên" value="${h(p.query || "")}" data-input="picker-query">
         <label class="toggle-inline"><input type="checkbox" id="picker-seats" data-change="picker-seats"${p.onlySeats ? " checked" : ""}> Còn ghế</label>
-        <label class="toggle-inline"><input type="checkbox" id="picker-noconf" data-change="picker-noconf"${p.hideConflicts ? " checked" : ""}> Ẩn lớp trùng</label>
+        <label class="toggle-inline"><input type="checkbox" id="picker-noconf" data-change="picker-noconf"${p.hideConflicts ? " checked" : ""}> Không trùng lịch</label>
       </div>
       <div class="drawer-body" data-scroll-key="drawer">
         ${list.length ? list.map((c) => pickerRow(m, c, p, forItem)).join("") : `<p class="section-empty">${total ? "Không có lớp nào khớp bộ lọc." : "Không có lớp nào học vào ca này."}</p>`}
@@ -167,12 +185,12 @@ function outcomeBox(a) {
   </div>`;
 }
 
-function frame({ title, body, foot, danger = false, wide = false }) {
+function frame({ title, body, foot, danger = false, wide = false, formSubmit = null }) {
+  const inner = `<div class="modal-body">${body}</div><div class="modal-foot">${foot}</div>`;
   return `<div class="modal-backdrop" data-act="modal-backdrop">
     <div class="modal-box${danger ? " danger-border" : ""}${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="modal-title" data-act="noop">
       <div class="modal-head"><h3 id="modal-title">${h(title)}</h3><button type="button" class="icon-btn" data-act="close-modal" aria-label="Đóng (Esc)" title="Đóng (Esc)">×</button></div>
-      <div class="modal-body">${body}</div>
-      <div class="modal-foot">${foot}</div>
+      ${formSubmit ? `<form data-submit="${h(formSubmit)}">${inner}</form>` : inner}
     </div>
   </div>`;
 }
@@ -183,7 +201,7 @@ function registerModal(m, md) {
   let box = "";
   let foot = `<button type="button" class="btn" data-act="close-modal" data-autofocus>Đóng</button>`;
   if (md.phase === "checking") {
-    box = `<div class="precheck-box" role="status"><strong>Đang hỏi server (CheckExitsRegist)…</strong><span>Chỉ đọc, chưa gửi gì.</span></div>`;
+    box = `<div class="precheck-box" role="status"><strong>Đang hỏi server…</strong><span>Chỉ đọc, chưa gửi gì.</span></div>`;
   } else if (md.phase === "error") {
     box = `<div class="precheck-box danger" role="alert"><strong>Không hỏi được server</strong><span>${h(md.error)}</span></div>`;
   } else if (md.phase === "ready" || md.phase === "sending") {
@@ -193,9 +211,10 @@ function registerModal(m, md) {
     const lc = pre.local_check || {};
     if (!pre.gate_open) lines.push(`Cổng chưa cho phép lệnh ghi: ${pre.gate_reason}`);
     if (sc.message) lines.push(`Server: ${sc.message}`);
-    if (sc.is_full && !/hết chỗ|đủ sĩ số/i.test(sc.message || "")) lines.push("Server: lớp đã hết chỗ.");
+    if (sc.is_full && !/hết chỗ|đủ sĩ số|đủ số lượng/i.test(sc.message || "")) lines.push("Server: lớp đã hết chỗ.");
     if (!sc.is_conflict) for (const c of lc.conflicts || []) lines.push(`Kiểm tra cục bộ: trùng lịch với ${c}`);
     if (!lc.parse_ok) lines.push("Lịch lớp này không đọc được, không kiểm được trùng lịch.");
+    if (lc.is_parent_child) lines.push("Lớp có lớp con thực hành/bài tập; app chặn gửi cả tay lẫn tự động.");
     if (lc.credit_note) lines.push(`Tín chỉ: ${lc.credit_note}${lc.credit_exceeded ? " (vượt trần)" : ""}`);
     if (lc.empty == null) lines.push("Không rõ số ghế.");
     const issues = !pre.ok;
@@ -218,7 +237,7 @@ function registerModal(m, md) {
   }
   return frame({
     title: "Đăng ký ngay",
-    body: `${classSummary(m, cls)}<p class="consequence">Gửi <strong>một lệnh đăng ký thật</strong> tới portal. Trước đó bot hỏi server để báo lớp đầy hoặc trùng lịch.</p>${box}`,
+    body: `${classSummary(m, cls)}<p class="consequence">Gửi <strong>một lệnh đăng ký thật</strong> tới portal. Trước đó bot hỏi server xem lớp còn chỗ và kiểm tra lịch cục bộ.</p>${box}`,
     foot,
   });
 }
@@ -322,7 +341,7 @@ function lockModal(m) {
   return frame({
     title: "Hủy và chuyển lớp đang khóa",
     body: `<p>${h(m.s.capabilities?.lock_reason || "")}</p>
-      <p>Khóa nằm trong code của bot, <strong>không bật được từ giao diện hay Cài đặt</strong>. Nó chỉ được gỡ trong một bản cập nhật, sau khi ghi được mẫu request hủy và chuyển lớp thật trên portal (H4, H5).</p>
+      <p>Khóa nằm trong code của bot, <strong>không bật được từ giao diện hay Cài đặt</strong>. Nó chỉ mở theo hai nấc trong các bản cập nhật được chủ dự án duyệt: thao tác tay sau khi đối chiếu hợp đồng hủy/chuyển lớp, và đường tự động sau khi có lần hủy và chuyển nhóm thật thành công trong bảng <code>evidence</code>.</p>
       <p>Trong lúc chờ: muốn hủy hay đổi lớp, làm trực tiếp trên tinchi.neu.edu.vn. Bot thấy thay đổi ở lần đồng bộ kế tiếp và chuyển mục liên quan sang Tạm dừng, không tự đăng ký lại.</p>
       <p class="muted">Công tắc “Tự đổi về lớp chính” của từng mục vẫn lưu được, nhưng chưa chạy.</p>`,
     foot: `<button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đã hiểu</button>`,
@@ -352,8 +371,8 @@ function gateModal(m) {
         ["Đọc quota lần cuối", h(g.last_checked_at ? `${fmtClock(g.last_checked_at)} (${fmtAge(serverNow() - g.last_checked_at)} trước)` : "chưa đọc")],
         ...(p.active ? [["Thăm dò mở giả", h(`lần ${p.attempts}/${p.max_attempts}, mục đầu danh sách. Portal: “${p.last_message}”`)]] : []),
       ])}
-      <p class="muted">Lệnh ghi chỉ được gửi khi quota đọc gần nhất hợp lệ, không cũ quá 10 giây, đúng học kỳ của kế hoạch và không có cờ quyền nào là false.</p>`,
-    foot: `${g.status === "turn_changed" ? `<button type="button" class="btn danger" data-act="gate-ack">Xác nhận đợt ${h(g.turn_id)}</button>` : ""}<button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>`,
+      <p class="muted">Lệnh ghi chỉ được gửi khi dữ liệu cổng hợp lệ, không cũ quá 10 giây, đúng học kỳ của kế hoạch và không có cờ quyền nào bị tắt.</p>`,
+    foot: `<button type="button" class="btn ghost" data-act="info-bot">Chi tiết bot & kết nối</button><span class="sum-spacer"></span>${g.status === "turn_changed" ? `<button type="button" class="btn danger" data-act="gate-ack">Xác nhận đợt ${h(g.turn_id)}</button>` : ""}<button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>`,
   });
 }
 
@@ -379,17 +398,53 @@ function botModal(m) {
 
 function creditsModal(m) {
   const c = m.s.credits || {};
+  const cv = m.creditView;
+  const sm = cv.scheduleMeta;
   const reasons = { rows_live: "đọc từ danh sách đã đăng ký", rows_live_empty: "đọc hợp lệ, 0 lớp", registration_closed: "cổng đóng nên chưa đọc được", rows_unavailable: "chưa đọc được" };
+  const remaining = c.used != null ? cv.cap - c.used : null;
+  const schedLabel = sm.valid
+    ? `Đợt 1 (18 TC): từ ${sm.round1Label} · Đợt 2 (25 TC): từ ${sm.round2Label}`
+    : "Chưa đặt lịch (đang áp dụng mặc định 18 TC)";
+  const capNote = c.cap_source === "registered_over_18"
+    ? "25 TC (tự dùng mức 25 vì portal báo đã đăng ký hơn 18 TC)"
+    : `${cv.cap} TC`;
   return frame({
     title: "Tín chỉ",
     body: dl([
-      ["Đã đăng ký / trần", h(`${c.used ?? "?"} / ${c.cap}`)],
-      ["Còn lại", h(c.remaining == null ? "không rõ" : String(c.remaining))],
-      ["Lịch chính (lớp chính + đã ĐK ngoài lịch)", h(`${c.planned_total} TC${c.planned_exceeds_cap ? " (vượt trần)" : ""}`)],
+      ["Đã đăng ký / mức đang áp dụng", h(`${c.used ?? "?"} / ${cv.cap} TC`)],
+      ["Trần tín chỉ hiệu lực", h(capNote)],
+      ["Còn lại theo mức hiện tại", h(remaining == null ? "không rõ" : `${remaining} TC`)],
+      ["Kế hoạch hiện tại", h(`${cv.planned} TC${cv.plannedOver ? ` (vượt mức ${cv.cap})` : ""}`)],
+      ["Lịch chuyển 18 → 25 TC", h(schedLabel)],
       ["Đang giữ chỗ cho lệnh chưa rõ", h(`${c.reserved_in_flight ?? 0} TC`)],
       ["Nguồn", h(reasons[c.reason] || c.reason || "")],
-    ]) + `<p class="muted">Không biết số đã dùng thì bot không chặn mù theo tín chỉ; server là nơi phán quyết.</p>`,
-    foot: `<button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>`,
+    ]) + `<p class="muted">Server dùng cùng mức 18 hoặc 25 tín chỉ theo Lịch đăng ký của học kỳ (hoặc 25 nếu portal báo đã đăng ký quá 18 TC).</p>`,
+    foot: `<button type="button" class="btn" data-act="open-credit-schedule">Lịch đăng ký…</button><span class="sum-spacer"></span><button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>`,
+  });
+}
+
+function creditScheduleModal(m, md) {
+  const v = validateCreditSchedule(md.round1At, md.round2At);
+  const semText = m.s.semester ? semesterLabel(m.s.semester) : "học kỳ hiện tại";
+  return frame({
+    title: "Lịch đăng ký",
+    formSubmit: "credit-schedule",
+    body: `<p>Nhập hai mốc ngày giờ theo giờ Việt Nam cho <strong>${h(semText)}</strong>. Từ mốc 1 áp dụng <strong>18 tín chỉ</strong>; đúng mốc 2 chuyển sang <strong>25 tín chỉ</strong>.</p>
+      <div class="field-row two">
+        <div class="field-col">
+          <label class="field-label" for="cs-r1">Bắt đầu đăng ký (18 TC)</label>
+          <input id="cs-r1" class="input" type="datetime-local" value="${h(md.round1At || "")}" data-input="cs-r1" data-change="cs-r1" data-autofocus>
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="cs-r2">Mở mức 25 tín chỉ</label>
+          <input id="cs-r2" class="input" type="datetime-local" value="${h(md.round2At || "")}" data-input="cs-r2" data-change="cs-r2">
+        </div>
+      </div>
+      <div id="cs-preview" class="precheck-box ${v.ok ? "ok" : v.empty ? "neutral" : "danger"}" role="status">
+        <strong>${v.ok ? "Tóm tắt áp dụng" : "Chưa lưu được"}</strong>
+        <span>${h(v.ok ? v.summary : v.message)}</span>
+      </div>`,
+    foot: `${md.hasSaved ? `<button type="button" class="btn ghost" data-act="credit-schedule-clear">Xóa lịch</button><span class="sum-spacer"></span>` : ""}<button type="button" class="btn" data-act="close-modal">Hủy</button><button id="cs-save" type="submit" class="btn primary"${v.ok ? "" : " disabled"}>Lưu lịch</button>`,
   });
 }
 
@@ -427,6 +482,7 @@ export function renderModal(m) {
     case "gate": return gateModal(m);
     case "bot": return botModal(m);
     case "credits": return creditsModal(m);
+    case "credit-schedule": return creditScheduleModal(m, md);
     case "logout": return logoutModal();
     case "mismatch": return mismatchModal(m);
     default: return "";

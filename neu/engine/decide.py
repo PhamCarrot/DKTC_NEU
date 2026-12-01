@@ -89,19 +89,18 @@ class Decider:
                 continue
             cls = pick["cls"]
             used = rt.credits_used()
-            cap = int(rt.setting("credit_cap"))
-            why = rt.reservations.check(course=cls["course_id"], credits=pick["credits"], slots=cls["slots"],
-                                        parse_ok=bool(cls["parse_ok"]), used=used, cap=cap)
-            if why:
-                continue
+            cap, _ = rt.effective_credit_cap(used=used)
             if not rt.locks.try_acquire("decider-probe", item_id=it["id"], courses=[cls["course_id"]]):
                 continue
             rt.locks.release("decider-probe")
             if probe["active"] and not rt.probe_may_send(it["id"]):
                 continue
             attempt_id = new_id("att")
-            rt.reservations.reserve(attempt_id, course=cls["course_id"], credits=pick["credits"], slots=cls["slots"],
-                                    parse_ok=bool(cls["parse_ok"]), item_id=it["id"])
+            why = rt.reservations.try_reserve(attempt_id, course=cls["course_id"], credits=pick["credits"],
+                                              slots=cls["slots"], parse_ok=bool(cls["parse_ok"]), used=used, cap=cap,
+                                              item_id=it["id"])
+            if why:
+                continue
             with self._lock:
                 self._inflight[it["id"]] = attempt_id
             self._pool.submit(self._send, it, pick, attempt_id)
@@ -137,6 +136,7 @@ class Decider:
     def _blocked_by_upper(self, upper: list[dict], pick: dict) -> bool:
         rt = self.rt
         cls = pick["cls"]
+        cls_empty = bool(cls.get("parse_ok")) and not (cls.get("slots") or [])
         key = normalize_course_key(cls["course_id"])
         busy = self.inflight_items()
         for up in upper:
@@ -145,8 +145,14 @@ class Decider:
             for o in up["options"]:
                 if normalize_course_key(o["course_id"]) == key:
                     return True
+                if cls_empty:
+                    continue
                 oc = rt.find_class(o["class_id"], o["regist_type"])
-                if not oc or not oc.get("parse_ok") or not cls.get("parse_ok"):
+                if not oc:
+                    return True
+                if oc.get("parse_ok") and not (oc.get("slots") or []):
+                    continue
+                if not oc.get("parse_ok") or not cls.get("parse_ok"):
                     return True
                 if schedule.overlap_weeks(cls["slots"], oc["slots"]):
                     return True
@@ -167,6 +173,9 @@ class Decider:
                 continue
             if unknown_rank is not None and o["rank"] > unknown_rank and o["tried_after_unknown"]:
                 continue
+            retry = rt._unknown_retries.get((it["id"], o["class_id"]))
+            if retry and time.time() < retry["next_at"]:
+                return None
             sample = rt.seats.get(o["class_id"])
             fresh = self.sample_fresh(sample)
             if burst:
@@ -182,12 +191,14 @@ class Decider:
                     continue
                 rt.full_marks.pop(o["class_id"], None)
             cls = rt.find_class(o["class_id"], o["regist_type"])
-            if not cls or not rt.raw.get(o["class_id"]):
+            raw = (rt.raw.get(o["class_id"]) or (cls.get("raw") if cls else None))
+            if not cls or not raw:
                 continue
-            reason = rt.structural_reason(cls, held=it["held_class_id"])
+            reason = rt.structural_reason(cls, held=it["held_class_id"], option=o)
             if reason:
                 return {"stop": reason}
-            return {"opt": o, "rank": o["rank"], "cls": cls, "credits": rt.class_credits(cls),
+            return {"opt": o, "rank": o["rank"], "cls": cls, "raw": raw,
+                    "credits": rt.class_credits(cls, option=o),
                     "after_unknown": unknown_rank is not None and o["rank"] > unknown_rank}
         return None
 
@@ -212,7 +223,7 @@ class Decider:
                 rt.reservations.release(attempt_id)
                 return
             attempt = rt.executor.run(
-                action="regist", objs=[rt.raw[cls["class_id"]]],
+                action="regist", objs=[pick["raw"]],
                 target={"class_id": cls["class_id"], "course_id": cls["course_id"], "regist_type": cls["regist_type"]},
                 item_id=it["id"], trigger=trigger, courses=[cls["course_id"]], authorize=authorize,
                 attempt_id=attempt_id)

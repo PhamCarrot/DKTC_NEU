@@ -32,7 +32,7 @@ class Ticket:
 
 class RequestBudget:
     def __init__(self, hard_cap: float = HARD_CAP_MAX, max_in_flight: int = 6, *,
-                 window: float = 1.05, recover_after: float = 60.0, step_every: float = 10.0,
+                 window: float = 1.12, recover_after: float = 60.0, step_every: float = 10.0,
                  slow_p50_s: float = 1.0, circuit_after_403: int = 3, clock=time.monotonic):
         self._cond = threading.Condition(threading.Lock())
         self._clock = clock

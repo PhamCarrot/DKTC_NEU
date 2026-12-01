@@ -13,22 +13,88 @@ export const DAYS = [
   { id: 8, label: "Chủ nhật", short: "CN" },
 ];
 
-export const PERIOD_TIMES = {
-  1: "07:00",
-  2: "07:55",
-  3: "08:55",
-  4: "09:50",
-  5: "10:45",
-  6: "13:00",
-  7: "13:55",
-  8: "14:55",
-  9: "15:50",
-  10: "16:45",
-  11: "17:45",
-  12: "18:40",
-  13: "19:35",
-  14: "20:30",
+export const PERIODS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+export const MAX_GRID_PERIOD = 9;
+export const SESSION_BREAKS = new Set([5, 9]);
+
+export const PERIOD_SCHEDULE = {
+  1: { start: "06:45", end: "08:00", session: "morning" },
+  2: { start: "08:10", end: "09:25", session: "morning" },
+  3: { start: "09:35", end: "10:50", session: "morning" },
+  4: { start: "11:00", end: "12:15", session: "morning" },
+  5: { start: "13:00", end: "14:15", session: "afternoon" },
+  6: { start: "14:25", end: "15:40", session: "afternoon" },
+  7: { start: "15:50", end: "17:05", session: "afternoon" },
+  8: { start: "17:15", end: "18:30", session: "afternoon" },
+  9: { start: "18:40", end: "19:55", session: "evening" },
 };
+
+export const PERIOD_TIMES = Object.fromEntries(
+  PERIODS.map((p) => [p, `${PERIOD_SCHEDULE[p].start}–${PERIOD_SCHEDULE[p].end}`]),
+);
+
+export const GDTC_SHIFTS = [
+  { shift: 1, label: "Ca 1 GDTC", start: "07:00", end: "09:00", periods: [1, 2] },
+  { shift: 2, label: "Ca 2 GDTC", start: "09:30", end: "11:30", periods: [3, 4] },
+  { shift: 3, label: "Ca 3 GDTC", start: "13:30", end: "15:30", periods: [5, 6] },
+  { shift: 4, label: "Ca 4 GDTC", start: "15:45", end: "17:45", periods: [7, 8] },
+];
+
+export function periodTimeRange(periods) {
+  if (!Array.isArray(periods) || periods.length === 0) return null;
+  const sorted = [...new Set(periods)].map(Number).sort((a, b) => a - b);
+  if (sorted.some((p) => !Number.isInteger(p) || p < 1 || p > MAX_GRID_PERIOD)) return null;
+  const first = PERIOD_SCHEDULE[sorted[0]];
+  const last = PERIOD_SCHEDULE[sorted[sorted.length - 1]];
+  if (!first || !last) return null;
+  return `${first.start}–${last.end}`;
+}
+
+export function slotOutOfRange(slot) {
+  const ps = slot?.periods;
+  if (!Array.isArray(ps) || ps.length === 0) return true;
+  return ps.some((p) => !Number.isInteger(p) || p < 1 || p > MAX_GRID_PERIOD);
+}
+
+function rawSegmentForSlot(cls, slot) {
+  const raw = String(cls?.schedule_raw || "").trim();
+  if (!raw) return "";
+  if ((cls.slots || []).length <= 1) return raw;
+  const parts = raw.split(/[;\r\n]+/).map((s) => s.trim()).filter(Boolean);
+  const re = slot.day === 8
+    ? /(?<!\p{L})(?:chủ\s*nhật|cn|(?:thứ|thu|t)\s*8)(?![\p{L}\p{N}])/iu
+    : new RegExp(`(?<!\\p{L})(?:thứ|thu|t)\\s*${slot.day}(?![\\p{L}\\p{N}])`, "iu");
+  const matched = parts.filter((s) => re.test(s));
+  return matched.length === 1 ? matched[0] : "";
+}
+
+export function gdtcShiftForSlot(cls, slot) {
+  if (!cls || cls.regist_type !== "GDTC" || !slot) return null;
+  const ps = [...new Set(slot.periods || [])].map(Number).sort((a, b) => a - b);
+  const byPeriods = GDTC_SHIFTS.find(
+    (s) => s.periods.length === ps.length && s.periods.every((p, idx) => p === ps[idx]),
+  );
+  if (byPeriods) return { known: true, ...byPeriods };
+  const rawMatch = rawSegmentForSlot(cls, slot).match(/(?<!\p{L})ca\s*([1-4])(?![\p{L}\p{N}])/iu);
+  if (rawMatch) {
+    const byShift = GDTC_SHIFTS.find((s) => s.shift === Number(rawMatch[1]));
+    if (byShift) return { known: true, ...byShift };
+  }
+  return { known: false };
+}
+
+export function classGridWarnings(cls) {
+  if (!cls || !cls.parse_ok) return [];
+  const out = [];
+  const slots = cls.slots || [];
+  if (slots.some((s) => slotOutOfRange(s))) {
+    out.push("Tiết ngoài khung 1–9: không xếp lên lưới tuần.");
+  }
+  if (slots.some((s) => gdtcShiftForSlot(cls, s)?.known === false)) {
+    out.push("Ca GDTC chưa nhận diện được: kiểm tra giờ thực tế trước khi chọn.");
+  }
+  return out;
+}
 
 export function expandRange(start, end) {
   const out = [];

@@ -1,11 +1,12 @@
 # DKTC_NEU
 
-DKTC_NEU chạy trên máy cá nhân, giúp sinh viên NEU xếp lịch học, theo dõi ghế trống và nhận báo khi có chỗ.
-App có tùy chọn tự gửi đăng ký. Đây là dự án cá nhân đang phát triển. Bản hiện tại chưa được kiểm tra với cổng thật.
+Ứng dụng chạy cục bộ trên máy cá nhân giúp sinh viên NEU soạn lịch học, canh ghế trống theo thời gian thực và gửi đăng ký trên cổng tín chỉ `tinchi.neu.edu.vn`.
 
-## Chạy trên Windows
+> **Trạng thái hiện tại:** Toàn bộ luồng đọc (đăng nhập, đọc chương trình/học kỳ, danh mục môn, chỉ tiêu/trạng thái cổng, danh sách đã đăng ký) đã đối chiếu trực tiếp với cổng NEU thật. Các lệnh ghi chưa từng được thử trực tiếp trên cổng trường; tính năng hủy lớp và chuyển nhóm bằng cổng thật hiện **khóa cứng** trên nhánh chính (xem thêm trong nhánh `test_final` nếu cần thử nghiệm thực tế).
 
-Cần Python 3.11 trở lên. Chạy các lệnh sau trong PowerShell từ thư mục dự án.
+## Cài đặt và chạy (Windows)
+
+Yêu cầu Python 3.11 trở lên. Chạy các lệnh sau trong PowerShell tại thư mục gốc dự án:
 
 ```powershell
 python -m venv .venv
@@ -13,19 +14,25 @@ python -m venv .venv
 .\start.bat
 ```
 
-App mở trong trình duyệt tại [localhost:8788](http://localhost:8788/).
+Mặc định giao diện web mở tại `http://127.0.0.1:8788`.
 
-## Sử dụng
+Nếu muốn chạy thử hoàn toàn an toàn trên tài khoản thật (chỉ đọc dữ liệu, chặn mọi request ghi ở tầng `PortalClient`):
 
-1. Đăng nhập và chọn học kỳ muốn soạn.
-2. Bấm một ô trên lịch tuần để chọn lớp chính và lớp dự phòng. Kéo các mục để đổi thứ tự ưu tiên.
-3. Dùng chế độ **Chỉ báo** để nhận thông báo. **Tự đăng ký** mặc định tắt và còn các lỗi đã biết khi gửi lệnh.
-4. Xem **Nhật ký gửi** sau mỗi lần đăng ký. Với mục **Chưa xác nhận**, kiểm tra kết quả trước khi gửi lại.
+```powershell
+.\.venv\Scripts\python.exe app.py --port 8788 --data-dir data-real --secret-store memory --read-only
+```
 
-Muốn hủy hoặc đổi lớp, dùng trực tiếp cổng của trường.
+Các tùy chọn khởi động khác của `app.py`: `--port`, `--data-dir`, `--api-base`, `--secret-store (keyring|memory)`, `--read-only`. Có thể dùng `supervise.py` để tự động khởi động lại tiến trình khi cần.
 
-## Đọc mã nguồn
+## Quy trình sử dụng nhanh
 
-- [Kiến trúc](docs/ARCHITECTURE.md)
-- [API của app](docs/API.md)
-- [Tích hợp với cổng NEU](docs/PORTAL.md)
+1. Đăng nhập tài khoản sinh viên, chọn chương trình đào tạo và học kỳ đang soạn.
+2. Chọn các môn học trên lưới tuần hoặc từ danh mục để thêm vào kế hoạch (một lớp chính và danh sách dự phòng theo thứ tự ưu tiên), kèm hai mốc lịch đăng ký `18 -> 25` tín chỉ nếu có.
+3. Chọn chế độ **Chỉ báo** để nhận thông báo khi có chỗ, hoặc bật **Tự đăng ký** (mặc định tắt) khi đã kiểm tra kỹ lịch và giới hạn tín chỉ.
+4. Theo dõi kết quả ở tab **Nhật ký gửi**. Nếu có lệnh rơi vào trạng thái **Chưa xác nhận** (do timeout, chuyển đợt hoặc lỗi mạng), kiểm tra lại trực tiếp trên cổng trường trước khi mở khóa mục.
+
+## Tài liệu kỹ thuật
+
+- [Kiến trúc hệ thống](docs/ARCHITECTURE.md)
+- [API cục bộ (REST & SSE)](docs/API.md)
+- [Đặc tả cổng tinchi.neu.edu.vn](docs/PORTAL.md)

@@ -28,6 +28,17 @@ def _expand(text: str, upper: int) -> list[int] | None:
     return sorted(out)
 
 
+def _split_numeric_room(weeks_text: str) -> tuple[str, str]:
+    head, sep, tail = weeks_text.rpartition(",")
+    prefix = _expand(head, MAX_WEEK) if sep else None
+    if prefix and (match := _RANGE.fullmatch(tail)):
+        start = int(match[1])
+        end = int(match[2]) if match[2] else start
+        if MAX_WEEK < start <= end or (not match[2] and 1 <= start <= prefix[-1]):
+            return head, tail.strip()
+    return weeks_text, ""
+
+
 def parse(schedule_raw) -> tuple[list[dict], bool]:
     text = str(schedule_raw or "").strip()
     if not text:
@@ -43,16 +54,14 @@ def parse(schedule_raw) -> tuple[list[dict], bool]:
         day = 8 if raw_day.startswith(("cn", "chủ")) else int(raw_day)
         if not 2 <= day <= 8:
             return slots, False
-        weeks_text, room = m.group("weeks"), (m.group("room") or "").strip()
-        if not room:
-            head, sep, tail = weeks_text.rpartition(",")
-            if sep and tail.strip().isdigit() and int(tail) > MAX_WEEK:
-                weeks_text, room = head, tail.strip()
+        weeks_text, room = m.group("weeks"), m.group("room")
+        if room is None:
+            weeks_text, room = _split_numeric_room(weeks_text)
         periods = _expand(m.group("periods"), MAX_PERIOD)
         weeks = _expand(weeks_text, MAX_WEEK)
         if not periods or not weeks:
             return slots, False
-        slots.append({"day": day, "periods": periods, "weeks": weeks, "room": room})
+        slots.append({"day": day, "periods": periods, "weeks": weeks, "room": room.strip()})
     return slots, bool(slots)
 
 

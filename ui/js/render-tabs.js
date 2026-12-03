@@ -1,15 +1,20 @@
-import { DAYS, actionLabel, outcomeMeta, triggerLabel } from "./schedule.js";
+import { DAYS, actionLabel, attemptTurnActive, outcomeMeta, triggerLabel } from "./schedule.js";
+import { ROW_LIMIT } from "./store.js";
 import {
   ageSpan,
+  attemptResolutionButtons,
   classConflicts,
-  classWriteBlock,
+  dropBlock,
   fmtClock,
   formatTimeMs,
   h,
   isConflictFree,
+  PARENT_CHILD_REASON,
+  registerBlock,
   scheduleText,
   seatMeta,
   shortCid,
+  swapBlock,
 } from "./model.js";
 
 // --- Shared bits ---------------------------------------------------------------
@@ -26,45 +31,58 @@ export function backupSelect(m, cls, idSuffix) {
 
 export function registerButton(m, cls, { itemId = null, compact = false } = {}) {
   if (m.regSet.has(cls.class_id)) return `<span class="badge done">Đã ĐK</span>`;
-  const block = classWriteBlock(m, cls);
-  const reason = !m.write.register.ok ? m.write.register.reason : block;
+  const reason = registerBlock(m, cls);
   const conflicts = classConflicts(m, cls);
   const risky = conflicts.some((c) => c.tone === "danger") || cls.empty === 0;
   const label = compact ? "ĐK ngay" : "Đăng ký ngay";
   const tone = risky ? " warn" : "";
   const title = reason || (risky ? "Có trùng lịch hoặc hết ghế. Bot sẽ kiểm tra trước khi gửi." : "Hỏi server trước xem lớp còn chỗ, rồi mới gửi lệnh thật.");
-  return `<button type="button" class="btn xs${tone}" data-act="register" data-class="${h(cls.class_id)}"${itemId ? ` data-item="${h(itemId)}"` : ""}${reason ? " disabled" : ""} title="${h(title)}">${label}${risky && !reason ? " (rủi ro)" : ""}</button>`;
+  const text = `${label}${risky && !reason ? " (rủi ro)" : ""}`;
+  return `<button type="button" class="btn xs${tone}" data-act="register" data-class="${h(cls.class_id)}"${itemId ? ` data-item="${h(itemId)}"` : ""}${reason ? " disabled" : ""} title="${h(title)}" aria-label="${h(`${text} ${cls.class_id}`)}">${text}</button>`;
 }
 
-function lockedButton(m, act, cls, label, lockedLabel, extra = "") {
-  const w = act === "drop" ? m.write.drop : m.write.drop.locked && m.write.transfer.locked ? m.write.transfer : { locked: false };
-  if (w.locked) {
-    return `<button type="button" class="btn xs locked" data-act="${act}" data-class="${h(cls.class_id)}" ${extra} title="Khóa cứng trong code tới khi có mẫu request thật (H4/H5). Bấm để xem giải thích.">${lockedLabel}</button>`;
-  }
-  return `<button type="button" class="btn xs ${act === "drop" ? "danger-outline" : ""}" data-act="${act}" data-class="${h(cls.class_id)}" ${extra}>${label}</button>`;
+export function parentChildNote(cls) {
+  return cls?.is_parent_child ? `<span class="opt-note warn" title="${h(PARENT_CHILD_REASON)}">Lớp cha–con · ĐK trên portal</span>` : "";
 }
 
-function planRef(m, cid) {
+export function registeredWriteButton(m, act, cls, label, lockedLabel, itemId) {
+  const isDrop = act === "drop";
+  const locked = m.write.drop.locked && (isDrop || m.write.transfer.locked);
+  const reason = locked ? null : isDrop ? dropBlock(m, cls) : swapBlock(m, cls);
+  const title = locked ? "Khóa cứng trong code với cổng NEU. Bấm để xem giải thích." : reason;
+  const tone = locked ? " locked" : isDrop ? " danger-outline" : "";
+  return `<button type="button" class="btn xs${tone}" data-act="${act}" data-class="${h(cls.class_id)}"${itemId ? ` data-item="${h(itemId)}"` : ""}${reason ? " disabled" : ""}${title ? ` title="${h(title)}"` : ""} aria-label="${h(`${locked ? lockedLabel : label} ${cls.class_id}`)}">${locked ? lockedLabel : label}</button>`;
+}
+
+function planRef(m, cid, where = "") {
   const ref = m.itemOf(cid);
   if (!ref) return "";
   const r = ref.opt.rank === 0 ? "chính" : `DP${ref.opt.rank}`;
-  return `<button type="button" class="link-btn" data-act="show-item" data-item="${h(ref.item.id)}">#${ref.item.position + 1} ${r}</button>`;
+  return `<button type="button" class="link-btn" data-act="show-item" data-item="${h(ref.item.id)}" aria-label="${h(`#${ref.item.position + 1} ${r} ${cid}${where}`)}">#${ref.item.position + 1} ${r}</button>`;
 }
 
 // --- Catalog & registered ----------------------------------------------------------
+
+export function moreButton(act, shown, total) {
+  return `<div class="list-more"><span class="muted">Đang hiện ${shown}/${total} lớp khớp bộ lọc.</span><button type="button" class="btn xs" data-act="${act}">Hiện thêm ${Math.min(ROW_LIMIT, total - shown)} lớp</button></div>`;
+}
+
+export function techDetails(parts, key, summary = "Chi tiết kỹ thuật") {
+  const text = parts.filter(Boolean).join(" · ");
+  return text ? `<details class="tech-details" data-open-key="${h(key)}"><summary>${h(summary)}</summary><span class="mono">${h(text)}</span></details>` : "";
+}
 
 function registeredSection(m) {
   const rs = m.s.registered_sync || {};
   const rows = m.registered;
   const prov = [
     `Đọc lần cuối ${fmtClock(rs.last_attempt_at)}`,
-    rs.http_status != null ? `HTTP ${rs.http_status}` : "",
     rs.valid ? `${rs.row_count} dòng hợp lệ` : `không hợp lệ${rs.error ? `: ${rs.error}` : ""}`,
   ].filter(Boolean);
   const total = rows.reduce((sum, c) => sum + (Number(c.credits) || 0), 0);
   const hideReal = m.destructiveAllLocked;
   const body = rows.length
-    ? `<table class="data-table">
+    ? `<div class="table-wrap" data-scroll-key="registered-table"><table class="data-table">
         <thead><tr><th>Mã lớp</th><th>Môn</th><th>Loại</th><th class="num">TC</th><th>Lịch</th><th>Trong lịch chính</th>${hideReal ? "" : `<th class="col-real">Gửi thật</th>`}</tr></thead>
         <tbody>${rows
           .map((c) => {
@@ -72,25 +90,26 @@ function registeredSection(m) {
             const ref = m.itemOf(c.class_id);
             return `<tr${cls.parse_ok ? "" : ` class="row-unparsed"`}>
               <td class="mono">${h(c.class_id)}</td>
-              <td>${h(c.course_name)}</td>
+              <td>${h(c.course_name)}${cls.is_parent_child ? `<div class="cell-notes">${parentChildNote(cls)}</div>` : ""}</td>
               <td>${c.regist_type ? `<span class="type-tag">${h(c.regist_type)}</span>` : `<span class="muted">—</span>`}</td>
               <td class="num">${h(c.credits)}</td>
               <td>${h(scheduleText(cls))}</td>
-              <td>${planRef(m, c.class_id) || `<span class="muted">ngoài lịch</span>`}</td>
+              <td>${planRef(m, c.class_id, " (lớp đã đăng ký)") || `<span class="muted">ngoài lịch</span>`}</td>
               ${hideReal ? "" : `<td class="col-real"><span class="action-sep">
-                ${lockedButton(m, "swap", cls, "Đổi lớp…", "Đổi lớp (khóa)", ref ? `data-item="${h(ref.item.id)}"` : "")}
-                ${lockedButton(m, "drop", cls, "Hủy lớp…", "Hủy (khóa)", ref ? `data-item="${h(ref.item.id)}"` : "")}
+                ${registeredWriteButton(m, "swap", cls, "Đổi lớp…", "Đổi lớp (khóa)", ref?.item.id)}
+                ${registeredWriteButton(m, "drop", cls, "Hủy lớp…", "Hủy (khóa)", ref?.item.id)}
               </span></td>`}
             </tr>`;
           })
           .join("")}</tbody>
-      </table>${hideReal ? `<p class="section-note muted">Hủy hoặc đổi lớp đã đăng ký làm trực tiếp trên portal.</p>` : ""}`
+      </table></div>${hideReal ? `<p class="section-note muted">Hủy hoặc đổi lớp đã đăng ký làm trực tiếp trên portal.</p>` : ""}`
     : `<p class="section-empty">${rs.valid ? "Portal trả 0 lớp đã đăng ký (đọc hợp lệ khi cổng mở)." : "Chưa đọc được danh sách đã đăng ký, nên không coi là 0 lớp."}</p>`;
   return `
   <section class="section-block">
     <div class="section-head">
       <h2>Lớp đã đăng ký trên portal</h2>
       <span class="muted">${h(prov.join(" · "))}${rows.length ? ` · ${total} TC` : ""}</span>
+      ${techDetails([rs.http_status != null ? `HTTP ${rs.http_status}` : ""], "registered-sync")}
       <span class="sum-spacer"></span>
       <button type="button" class="btn xs" data-act="sync-registered"${m.ui.busy.has("sync") ? " disabled" : ""}>${m.ui.busy.has("sync") ? "Đang đồng bộ…" : "Đồng bộ ngay"}</button>
     </div>
@@ -114,8 +133,10 @@ function catalogSection(m) {
     if (q && !`${c.class_id} ${c.course_name} ${c.professor} ${c.course_id}`.toLowerCase().includes(q)) return false;
     return true;
   });
+  const limit = f.limit || ROW_LIMIT;
+  const shown = list.slice(0, limit);
   const byCourse = new Map();
-  for (const c of list) {
+  for (const c of shown) {
     if (!byCourse.has(c.course_id)) byCourse.set(c.course_id, []);
     byCourse.get(c.course_id).push(c);
   }
@@ -126,7 +147,7 @@ function catalogSection(m) {
   const pills = [`<button type="button" class="type-pill${f.type === "all" ? " active" : ""}" data-act="cat-type" data-type="all">Tất cả <span class="mono">${store.classes.length}</span></button>`]
     .concat(
       types.map(
-        (t) => `<button type="button" class="type-pill${f.type === t.code ? " active" : ""}${t.ok ? "" : " has-error"}" data-act="cat-type" data-type="${h(t.code)}" title="${h(t.name)}${t.ok ? "" : `: ${t.error}`}">${h(t.code)} <span class="mono">${t.ok ? countBy.get(t.code) || 0 : "lỗi"}</span></button>`,
+        (t) => `<button type="button" class="type-pill${f.type === t.code ? " active" : ""}${t.ok ? "" : " has-error"}" data-act="cat-type" data-type="${h(t.code)}" title="${h(t.name)}${t.ok ? "" : `: ${h(t.error)}`}">${h(t.code)} <span class="mono">${t.ok ? countBy.get(t.code) || 0 : "lỗi"}</span></button>`,
       ),
     )
     .join("");
@@ -144,10 +165,10 @@ function catalogSection(m) {
           const rowCls = !c.parse_ok ? "row-unparsed" : danger ? "row-conflict" : "";
           return `<tr${rowCls ? ` class="${rowCls}"` : ""}>
             <td class="mono">${h(c.class_id)}</td>
-            <td>${h(scheduleText(c))}<div class="cell-sub">${h(c.professor)}</div>${conf.length ? `<div class="cell-notes">${conf.map((x) => `<span class="opt-note ${x.tone}">${h(x.label)}</span>`).join("")}</div>` : ""}</td>
-            <td class="num"><span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.short)}</span>${ageSpan(c.updated_at, m.staleAfter(c), { cid: c.class_id })}</td>
+            <td>${h(scheduleText(c))}<div class="cell-sub">${h(c.professor ?? "—")}</div>${conf.length || c.is_parent_child ? `<div class="cell-notes">${parentChildNote(c)}${conf.map((x) => `<span class="opt-note ${x.tone}">${h(x.label)}</span>`).join("")}</div>` : ""}</td>
+            <td class="num"><span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.short)}</span>${ageSpan(null, null, { cid: c.class_id, watched: m.watched.has(c.class_id) })}</td>
             <td>${inPlan || (m.regSet.has(c.class_id) ? `<span class="muted">ngoài lịch</span>` : "")}</td>
-            <td class="col-plan">${inPlan ? "" : `<span class="action-sep"><button type="button" class="btn xs" data-act="add-item" data-class="${h(c.class_id)}">+ Mục mới</button>${backupSelect(m, c, `cat-${c.class_id}`)}</span>`}</td>
+            <td class="col-plan">${inPlan ? "" : `<span class="action-sep"><button type="button" class="btn xs" data-act="add-item" data-class="${h(c.class_id)}" aria-label="+ Mục mới ${h(c.class_id)}">+ Mục mới</button>${backupSelect(m, c, `cat-${c.regist_type ?? ""}-${c.class_id}`)}</span>`}</td>
             <td class="col-real">${registerButton(m, c, { compact: true })}</td>
           </tr>`;
         })
@@ -178,10 +199,10 @@ function catalogSection(m) {
     </div>
     ${failed.map((t) => `<div class="inline-note danger">Loại ${h(t.code)} (${h(t.name)}) đọc lỗi: ${h(t.error)}. Các loại khác không bị ảnh hưởng. Bấm Làm mới danh mục để thử lại.</div>`).join("")}
     ${list.length
-      ? `<table class="data-table catalog-table">
+      ? `<div class="table-wrap" data-scroll-key="catalog-table"><table class="data-table catalog-table">
           <thead><tr><th>Lớp</th><th>Lịch · giảng viên</th><th class="num">Trống/tối đa · mẫu</th><th>Trong lịch</th><th class="col-plan">Kế hoạch (không gửi gì)</th><th class="col-real">Gửi thật</th></tr></thead>
           <tbody>${rows}</tbody>
-        </table>`
+        </table></div>${list.length > shown.length ? moreButton("cat-more", shown.length, list.length) : ""}`
       : `<p class="section-empty">Không có lớp nào khớp bộ lọc.</p>`}
   </section>`;
 }
@@ -195,10 +216,10 @@ export function renderCatalog(m) {
 const OUTCOMES = [
   ["all", "Tất cả"],
   ["inflight", "Đang gửi"],
-  ["verified", "verified"],
-  ["rejected", "rejected"],
-  ["blocked", "blocked"],
-  ["unconfirmed", "unconfirmed"],
+  ["verified", "Đã xác nhận"],
+  ["rejected", "Bị từ chối"],
+  ["blocked", "Bot chặn"],
+  ["unconfirmed", "Chưa rõ"],
 ];
 
 function outcomeKey(a) {
@@ -228,17 +249,19 @@ export function renderLog(m) {
     const chained = len > 1;
     const dot = a.outcome === "verified" ? "ok" : a.outcome === "rejected" ? "danger" : a.outcome === "unconfirmed" ? "warn" : "";
     const item = a.item_id ? m.itemById(a.item_id) : null;
+    const pending = a.outcome === "unconfirmed" && !a.reconciled;
+    const canResolve = m.s?.gate ? !attemptTurnActive(a, m.s) : a.can_resolve_unconfirmed;
     return `<tr class="${chained ? "in-chain" : ""}${idx === len - 1 ? " chain-end" : ""}">
       <td class="chain-cell">${chained ? `<span class="chain-line${idx === 0 ? " first" : ""}${idx === len - 1 ? " last" : ""}"></span><span class="chain-dot ${dot}"></span>` : ""}<span class="mono">${h(a.fired_at ? formatTimeMs(a.fired_at) : `${formatTimeMs(a.intent_at)}`)}</span>${a.fired_at ? "" : `<div class="muted small">chưa rời máy</div>`}</td>
       <td>${h(triggerLabel(a.trigger))}</td>
       <td>${h(actionLabel(a.action))}</td>
       <td><span class="mono">${h(a.class_id)}</span><div class="muted small">${h(a.course_name)}</div></td>
-      <td><span class="badge ${om.cls}">${h(om.label)}</span></td>
-      <td class="num mono">${a.http_status ?? ""}</td>
-      <td class="num mono">${a.fired_at && a.latency_ms != null ? `${a.latency_ms} ms` : ""}</td>
-      <td>${a.reconciled ? "Đã đối soát" : a.outcome === "unconfirmed" ? `<span class="opt-note warn">Đang đối soát</span>` : ""}</td>
+      <td><span class="badge ${om.cls}" data-outcome="${h(om.code)}">${h(om.label)}</span></td>
+      <td>${techDetails([a.http_status != null ? `HTTP ${a.http_status}` : "", a.latency_ms != null ? `${a.latency_ms} ms` : a.fired_at ? "đã gửi, chưa có độ trễ" : "chưa rời máy"], `log-${a.attempt_id}`, "Chi tiết")}</td>
+      <td>${a.reconciled ? "Đã đối soát" : pending && canResolve ? attemptResolutionButtons(a.attempt_id)
+        : pending ? `<span class="opt-note warn">Đang đối soát</span>` : ""}</td>
       <td class="msg-cell">${a.reason ? `<span class="verbatim">${h(a.reason)}</span>` : ""}</td>
-      <td>${item ? `<button type="button" class="link-btn" data-act="show-item" data-item="${h(item.id)}">#${item.position + 1}</button>` : `<span class="muted">${a.item_id ? "đã gỡ" : "ngoài lịch"}</span>`}</td>
+      <td>${item ? `<button type="button" class="link-btn" data-act="show-item" data-item="${h(item.id)}" aria-label="${h(`#${item.position + 1} ${actionLabel(a.action)} ${a.class_id} ${formatTimeMs(a.fired_at || a.intent_at)}`)}">#${item.position + 1}</button>` : `<span class="muted">${a.item_id ? "đã gỡ" : "ngoài lịch"}</span>`}</td>
     </tr>`;
   };
 
@@ -268,16 +291,16 @@ export function renderLog(m) {
       </select>
     </div>
     <dl class="outcome-legend">
-      <div><dt><span class="badge verified">verified</span></dt><dd>readback thấy đúng lớp trên portal</dd></div>
-      <div><dt><span class="badge rejected">rejected</span></dt><dd>portal từ chối, kèm nguyên văn</dd></div>
-      <div><dt><span class="badge blocked">blocked</span></dt><dd>bot tự chặn, lệnh chưa rời máy</dd></div>
-      <div><dt><span class="badge unconfirmed">unconfirmed</span></dt><dd>đã gửi, chưa biết kết quả. Có thể đã thành công: đừng đăng ký lại</dd></div>
+      <div><dt><span class="badge verified">Đã xác nhận</span></dt><dd>đọc lại danh sách lớp đã đăng ký và thấy đúng lớp trên portal</dd></div>
+      <div><dt><span class="badge rejected">Bị từ chối</span></dt><dd>portal từ chối, kèm nguyên văn</dd></div>
+      <div><dt><span class="badge blocked">Bot chặn</span></dt><dd>bot tự chặn, lệnh chưa rời máy</dd></div>
+      <div><dt><span class="badge unconfirmed">Chưa rõ</span></dt><dd>đã gửi, chưa biết kết quả. Có thể đã thành công: đừng đăng ký lại</dd></div>
     </dl>
     ${groups.length
-      ? `<table class="data-table log-table">
-          <thead><tr><th>Giờ gửi</th><th>Nguồn</th><th>Lệnh</th><th>Lớp</th><th>Kết quả</th><th class="num">HTTP</th><th class="num">Độ trễ</th><th>Đối soát</th><th>Thông điệp (nguyên văn)</th><th>Mục</th></tr></thead>
+      ? `<div class="table-wrap" data-scroll-key="log-table"><table class="data-table log-table">
+          <thead><tr><th>Giờ gửi</th><th>Nguồn</th><th>Lệnh</th><th>Lớp</th><th>Kết quả</th><th>Kỹ thuật</th><th>Đối soát</th><th>Thông điệp</th><th>Mục</th></tr></thead>
           <tbody>${body}</tbody>
-        </table>`
+        </table></div>`
       : `<p class="section-empty">${all.length ? "Không có lần gửi nào khớp bộ lọc." : "Chưa có lần gửi nào. Bot ghi lại ở đây mọi lệnh đăng ký, hủy, chuyển lớp, kể cả lệnh bị tự chặn."}</p>`}
   </section>
 </div>`;
@@ -289,9 +312,9 @@ function secretField(id, label, configured, placeholder) {
   return `<div class="field-col">
     <div class="field-row-head"><label class="field-label" for="${id}">${h(label)}</label><span class="field-help">${configured ? "Đã lưu" : "Chưa cấu hình"}</span></div>
     <div class="secret-row">
-      <input id="${id}" class="input" type="password" autocomplete="off" placeholder="${h(configured ? "Đã lưu, nhập để thay" : placeholder)}" data-input="secret" data-key="${id}">
-      <button type="button" class="btn" data-act="save-secret" data-key="${id}">Lưu</button>
-      ${configured ? `<button type="button" class="btn ghost" data-act="clear-secret" data-key="${id}">Xóa</button>` : ""}
+      <input id="${id}" class="input" type="password" autocomplete="off" placeholder="${h(configured ? "Đã lưu, nhập để thay" : placeholder)}" data-draft data-key="${h(id)}">
+      <button type="button" class="btn" data-act="save-secret" data-key="${id}" aria-label="${h(`Lưu ${label}`)}">Lưu</button>
+      ${configured ? `<button type="button" class="btn ghost" data-act="clear-secret" data-key="${id}" aria-label="${h(`Xóa ${label}`)}">Xóa</button>` : ""}
     </div>
   </div>`;
 }
@@ -341,8 +364,11 @@ export function renderSettings(m) {
         ${perm === "default" ? `<div><button type="button" class="btn xs" data-act="notify-permission">Xin quyền thông báo</button></div>` : ""}
         ${check("set-sound", "sound_enabled", st.sound_enabled, "Âm thanh")}
         ${secretField("telegram_bot_token", "Telegram: token bot", st.telegram?.configured, "Dán token từ BotFather")}
-        <div class="field-row"><div class="field-col"><label class="field-label" for="set-chat">Telegram: chat ID</label><span class="field-help">${st.telegram?.chat_id_masked ? `Đang dùng ${h(st.telegram.chat_id_masked)}` : "Chưa có"}</span></div>
-          <input id="set-chat" class="input" type="text" inputmode="numeric" placeholder="Nhập chat ID mới" data-change="setting-chat"></div>
+        <div class="field-col">
+          <div class="field-row-head"><label class="field-label" for="set-chat">Telegram: chat ID</label><span class="field-help">${st.telegram?.chat_id_masked ? `Đang dùng ${h(st.telegram.chat_id_masked)}` : "Chưa có"}</span></div>
+          <div class="secret-row"><input id="set-chat" class="input" type="text" inputmode="numeric" placeholder="Nhập chat ID mới" data-draft>
+            <button type="button" class="btn" data-act="save-secret" data-key="telegram_chat_id" aria-label="Lưu Telegram: chat ID">Lưu</button>
+            ${st.telegram?.chat_id_masked ? `<button type="button" class="btn ghost" data-act="clear-secret" data-key="telegram_chat_id" aria-label="Xóa Telegram: chat ID">Xóa</button>` : ""}</div></div>
         ${secretField("discord_webhook_url", "Discord: webhook", st.discord?.configured, "Dán URL webhook")}
         ${results ? `<ul class="notify-results">${results.map((r) => `<li class="${r.ok ? "ok" : "fail"}"><strong>${h(r.channel)}</strong>: ${r.ok ? "đã gửi" : "không gửi được"}. ${h(r.detail)}</li>`).join("")}</ul>` : ""}
       </div>

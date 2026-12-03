@@ -23,5 +23,10 @@ backups.frozen
 __pycache__/
 *.pyc
 
+# screenshots from tools/ui_checks (docs/images is curated and tracked)
+docs/ui-shots/
+*.png
+!docs/images/*.png
+
 # os
 Thumbs.db

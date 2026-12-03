@@ -1,4 +1,10 @@
-/* REST and SSE adapter for the Flask app. See docs/API.md. */
+/**
+ * Transport adapter. The UI talks only to this object; each method maps to one endpoint of
+ * docs/API.md. Events arrive through subscribe() with the SSE event
+ * names of the contract, plus two adapter-level events:
+ *   "_conn"  {status: "connected" | "reconnecting"}  (EventSource open/error)
+ *   "resync" (server asked for a fresh snapshot; the HTTP adapter emits this for `stream_gap`)
+ */
 
 export class ApiError extends Error {
   constructor(status, code, message, details = null) {
@@ -13,12 +19,12 @@ export function readMutationToken() {
   return document.querySelector('meta[name="neu-mutation-token"]')?.content || "";
 }
 
-
-/** Server-sent events of docs/API.md that the UI consumes. */
-const SSE_EVENTS = ["seat", "seat_batch", "attempt", "plan", "gate", "health", "credits", "registered", "alert", "stream_gap"];
+/** Server-sent events that the UI consumes. See docs/API.md. */
+const SSE_EVENTS = ["seat", "seat_batch", "attempt", "plan", "gate", "health", "credits", "registered", "alert", "catalog", "session", "stream_gap"];
 
 /**
- * HTTP + EventSource adapter for the real backend (Flask, neu/api.py). Every mutating request carries X-NEU-Token; errors become ApiError
+ * HTTP and EventSource adapter for Flask (docs/API.md).
+ * Mutating requests carry X-NEU-Token. Errors become ApiError
  * with the server's {error, code, details}.
  */
 export class HttpApi {
@@ -135,6 +141,9 @@ export class HttpApi {
   // --- Snapshot & catalog ----------------------------------------------------
   getState() { return this._req("GET", "/api/state"); }
   getClasses() { return this._req("GET", "/api/classes"); }
+  getCourseClasses(courseId) {
+    return this._req("GET", `/api/classes?course_id=${encodeURIComponent(courseId)}&include_hidden=1`);
+  }
   refreshClasses() { return this._req("POST", "/api/classes/refresh"); }
 
   // --- Plan ------------------------------------------------------------------
@@ -144,6 +153,9 @@ export class HttpApi {
   resumePlanItem(itemId) { return this._req("POST", `/api/plan/items/${encodeURIComponent(itemId)}/resume`); }
   resolveUnconfirmed(itemId, resolution = "paused") {
     return this._req("POST", `/api/plan/items/${encodeURIComponent(itemId)}/resolve-unconfirmed`, { resolution });
+  }
+  resolveUnconfirmedAttempt(attemptId, resolution) {
+    return this._req("POST", `/api/attempts/${encodeURIComponent(attemptId)}/resolve-unconfirmed`, { resolution });
   }
   reorderPlan(itemIds) { return this._req("POST", "/api/plan/order", { item_ids: itemIds }); }
 
@@ -162,10 +174,9 @@ export class HttpApi {
 
   // --- Log, settings, notify -------------------------------------------------
   getAttempts() { return this._req("GET", "/api/attempts"); }
-  /** Settings have no SSE event of their own; ask the UI for a fresh snapshot. */
   async patchSettings(patch) {
     const res = await this._req("PATCH", "/api/settings", patch);
-    this._dispatch({ id: null, type: "resync", data: null });
+    this._dispatch({ id: null, type: "settings", data: res.settings });
     return res;
   }
   setCreditSchedule(body) { return this._req("PUT", "/api/credit-schedule", body); }

@@ -6,6 +6,7 @@ import logging
 import logging.handlers
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 from neu import adapter
@@ -13,11 +14,12 @@ from neu import adapter
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PORT = 8788
 ERROR_ALREADY_EXISTS = 183
+EXIT_ALREADY_RUNNING = 78
 
 
 def mutex_name(data_dir: Path | str) -> str:
     digest = hashlib.sha1(str(Path(data_dir).resolve()).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
-    return f"Local\neu-monitor-v2-{digest}"
+    return rf"Local\neu-monitor-v2-{digest}"
 
 
 class InstanceMutex:
@@ -36,7 +38,7 @@ class InstanceMutex:
         k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
         handle = k32.CreateMutexW(None, False, self.name)
         if not handle:
-            return True
+            return False
         if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
             k32.CloseHandle(wintypes.HANDLE(handle))
             return False
@@ -73,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--data-dir", default=str(ROOT / "data"))
     ap.add_argument("--api-base", default=adapter.PORTAL_API_BASE,
-                    help="mặc định portal thật; trỏ vào simulator để thử: http://127.0.0.1:8799/api/")
+                    help="URL API đích. Mặc định là cổng tín chỉ NEU.")
     ap.add_argument("--secret-store", choices=("keyring", "memory"), default="keyring",
                     help="memory: không đọc/ghi Windows Credential Manager (thử với simulator, test)")
     ap.add_argument("--read-only", action="store_true",
@@ -84,32 +86,32 @@ def main(argv: list[str] | None = None) -> int:
     mutex = InstanceMutex(data_dir)
     if not mutex.acquire():
         print(f"Đã có một DKTC_NEU chạy với thư mục dữ liệu {data_dir}.", file=sys.stderr)
-        return 1
-    setup_logging(data_dir)
-    from werkzeug.serving import make_server
+        return EXIT_ALREADY_RUNNING
+    with ExitStack() as cleanup:
+        cleanup.callback(mutex.release)
+        setup_logging(data_dir)
+        from werkzeug.serving import make_server
 
-    from neu.api import create_app
-    from neu.engine.runtime import Runtime
+        from neu.api import create_app
+        from neu.engine.runtime import Runtime
 
-    from neu.secrets import KeyringSecretStore, MemorySecretStore
+        from neu.secrets import MemorySecretStore
 
-    secrets = MemorySecretStore() if args.secret_store == "memory" else KeyringSecretStore()
-    runtime = Runtime(data_dir, api_base=args.api_base, secrets=secrets, read_only=args.read_only)
-    app = create_app(runtime, ui_dir=ROOT / "ui")
-    server = make_server("127.0.0.1", args.port, app, threaded=True)
-    runtime.start()
-    logging.getLogger("neu.app").info("DKTC_NEU ở http://127.0.0.1:%d, portal %s, dữ liệu %s%s",
-                                      args.port, args.api_base, data_dir, ", chỉ đọc" if args.read_only else "")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.shutdown()
-        runtime.close()
-        mutex.release()
+        secrets = MemorySecretStore() if args.secret_store == "memory" else None
+        runtime = Runtime(data_dir, api_base=args.api_base, secrets=secrets, read_only=args.read_only)
+        cleanup.callback(runtime.close)
+        app = create_app(runtime, ui_dir=ROOT / "ui")
+        server = make_server("127.0.0.1", args.port, app, threaded=True)
+        cleanup.callback(server.server_close)
+        cleanup.callback(runtime.begin_stop)
+        runtime.start()
+        logging.getLogger("neu.app").info("DKTC_NEU ở http://127.0.0.1:%d, portal %s, dữ liệu %s%s",
+                                          args.port, args.api_base, data_dir, ", chỉ đọc" if args.read_only else "")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

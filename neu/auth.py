@@ -129,11 +129,10 @@ class SingleFlightAuth:
                                   json={"username": self.username, "password": self.password}, purpose="read")
         status = int(resp.status)
         if 400 <= status < 500 and status not in NON_CREDENTIAL_STATUSES:
-            message = adapter.portal_message(resp.data, resp.text)
             with self._state:
                 self.failures += 1
                 self.locked = self.failures >= self.max_failures
-                self.last_error = message or f"HTTP {status}"
+                self.last_error = f"HTTP {status}"
                 failures, locked = self.failures, self.locked
             raise AuthRejected(status, self.last_error, failures, locked)
         if status != 200:

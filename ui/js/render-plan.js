@@ -1,15 +1,18 @@
 import { actionLabel, classGridWarnings, itemStateMeta, outcomeMeta } from "./schedule.js";
 import {
   ageSpan,
+  canResolvePlanItem,
   classSuffix,
-  classWriteBlock,
   fmtClock,
   h,
+  PARENT_CHILD_REASON,
+  registerBlock,
   scheduleText,
   seatMeta,
   semesterKeyLabel,
   shortCid,
 } from "./model.js";
+import { parentChildNote, registeredWriteButton } from "./render-tabs.js";
 
 const STATE_ORDER = [
   ["lost_seat", "mất cả 2 lớp", "Mất cả 2 lớp"],
@@ -37,8 +40,9 @@ function optChip(m, item, o) {
   if (held) status = `<span class="opt-state">đang giữ</span>`;
   else if (stopped) status = `<span class="opt-state">dừng</span>`;
   else if (m.regSet.has(o.class_id)) status = `<span class="opt-state">đã ĐK</span>`;
-  else status = `<span class="seat seat-${sm.tone}">${h(sm.short)}</span>${ageSpan(cls?.updated_at, m.staleAfter(cls), { hideFresh: true, cid: o.class_id })}`;
+  else status = `<span class="seat seat-${sm.tone}">${h(sm.short)}</span>${ageSpan(null, null, { hideFresh: true, cid: o.class_id, watched: true })}`;
   const tips = [`${rank}: ${o.course_name} · ${o.class_id}`, scheduleText(cls), sm.title];
+  if (cls?.is_parent_child) tips.push(PARENT_CHILD_REASON);
   if (stopped) tips.push(`Dừng: ${o.stopped_reason}`);
   for (const c of o.conflicts || []) tips.push(c.label || "Trùng lịch");
   if (cls) for (const msg of classGridWarnings(cls)) tips.push(msg);
@@ -54,40 +58,45 @@ const PROBLEM_STATES = new Set(["unconfirmed", "stopped", "paused", "lost_seat"]
 
 function reasonLine(m, item, expanded = false) {
   const la = item.last_attempt;
-  const btn = (act, label, tone = "") => `<button type="button" class="btn xs ${tone}" data-act="${act}" data-item="${h(item.id)}">${label}</button>`;
+  const ctx = `mục #${item.position + 1} ${item.options[0]?.course_name || ""}`.trim();
+  const btn = (act, label, tone = "") => `<button type="button" class="btn xs ${tone}" data-act="${act}" data-item="${h(item.id)}" aria-label="${h(`${label} ${ctx}`)}">${label}</button>`;
   switch (item.state) {
     case "unconfirmed": {
-      const turnMismatch = la?.turn_id && m.s.gate?.turn_id && String(la.turn_id) !== String(m.s.gate.turn_id);
-      const canResolve = m.s.gate?.status !== "open" || turnMismatch;
+      if (item.requires_attempt_resolution) {
+        return `<div class="plan-reason warn" data-act="noop" draggable="false"><span>Lệnh cũ thiếu chương trình học. Kiểm tra trên cổng NEU rồi xác nhận từng lệnh trong Nhật ký gửi.</span><span class="reason-actions"><button type="button" class="btn xs" data-act="tab" data-tab="log" data-item="${h(item.id)}" aria-label="${h(`Xem Nhật ký ${ctx}`)}">Xem Nhật ký</button></span></div>`;
+      }
+      const turn = String(m.s.gate?.turn_id ?? "");
+      const turnMismatch = (item.pending_unconfirmed_turns ?? [la?.turn_id]).some((t) => t && String(t) !== turn);
+      const canResolve = canResolvePlanItem(item, m.s.gate);
       const msg = turnMismatch && item.stop_reason
         ? h(item.stop_reason)
         : `Đừng đăng ký lại: lệnh ${h(actionLabel(la?.action).toLowerCase())} <span class="mono">${h(shortCid(la?.class_id))}</span> có thể đã thành công. Mục khóa tới khi đối soát xong.`;
       const actions = `${btn("sync-registered", "Đồng bộ kiểm tra")}${canResolve ? btn("resolve-unconfirmed", "Mở khóa (đã kiểm)") : ""}`;
-      return `<div class="plan-reason warn"><span title="${h(la?.reason || item.stop_reason || "")}">${msg}</span><span class="reason-actions">${actions}</span></div>`;
+      return `<div class="plan-reason warn" data-act="noop" draggable="false"><span title="${h(la?.reason || item.stop_reason || "")}">${msg}</span><span class="reason-actions">${actions}</span></div>`;
     }
     case "stopped":
-      return `<div class="plan-reason danger"><span title="${h(item.stop_reason || "")}">${h(item.stop_reason || "Đã dừng, cần bạn xem.")}</span>${btn("resume-item", "Tiếp tục canh")}</div>`;
+      return `<div class="plan-reason danger" data-act="noop" draggable="false"><span title="${h(item.stop_reason || "")}">${h(item.stop_reason || "Đã dừng, cần bạn xem.")}</span>${btn("resume-item", "Tiếp tục canh")}</div>`;
     case "paused":
-      return `<div class="plan-reason neutral"><span title="${h(item.stop_reason || "")}">${h(item.stop_reason || "Tạm dừng.")}</span>${btn("resume-item", "Tiếp tục canh")}</div>`;
+      return `<div class="plan-reason neutral" data-act="noop" draggable="false"><span title="${h(item.stop_reason || "")}">${h(item.stop_reason || "Tạm dừng.")}</span>${btn("resume-item", "Tiếp tục canh")}</div>`;
     case "lost_seat":
-      return `<div class="plan-reason danger strong"><span title="${h(item.stop_reason || "")}">${h(item.stop_reason || "Mất cả hai lớp khi đổi lớp.")}</span><span class="reason-actions">${btn("pick-for-item", "Tìm lớp khác cùng ca")}${btn("resume-item", "Tiếp tục canh", "primary")}</span></div>`;
+      return `<div class="plan-reason danger strong" data-act="noop" draggable="false"><span title="${h(item.stop_reason || "")}">${h(item.stop_reason || "Mất cả hai lớp khi đổi lớp.")}</span><span class="reason-actions">${btn("pick-for-item", "Tìm lớp khác cùng ca")}${btn("resume-item", "Tiếp tục canh", "primary")}</span></div>`;
     case "held": {
       const p = item.options[0];
       const pc = p && m.classById.get(p.class_id);
       const wantsUpgrade = p && (item.upgrade_same || item.upgrade_cross);
       if (expanded && pc && pc.empty > 0) {
         if (m.destructiveAllLocked) {
-          return `<div class="plan-reason neutral"><span>Lớp chính đang còn ${pc.empty} ghế. Đổi sang lớp chính trực tiếp trên portal nếu cần.</span></div>`;
+          return `<div class="plan-reason neutral" data-act="noop" draggable="false"><span>Lớp chính đang còn ${pc.empty} ghế. Đổi sang lớp chính trực tiếp trên portal nếu cần.</span></div>`;
         }
         if (wantsUpgrade && m.upgradeLocked) {
-          return `<div class="plan-reason neutral"><span title="${h(m.s.capabilities?.lock_reason || "Hủy và chuyển lớp đang khóa cứng trong code.")}">Lớp chính đang còn ${pc.empty} ghế. Tự đổi về chưa chạy (hủy/chuyển còn khóa); đổi tay trên portal nếu cần.</span></div>`;
+          return `<div class="plan-reason neutral" data-act="noop" draggable="false"><span title="${h(m.s.capabilities?.lock_reason || "Hủy và chuyển lớp đang khóa cứng trong code.")}">Lớp chính đang còn ${pc.empty} ghế. Tự đổi về chưa chạy (hủy/chuyển còn khóa); đổi tay trên portal nếu cần.</span></div>`;
         }
       }
       return "";
     }
     default:
       if (expanded && la && (la.outcome === "blocked" || la.outcome === "rejected")) {
-        return `<div class="plan-reason muted"><span title="${h(la.reason || "")}"><span class="mono">${h(la.outcome)}</span> lần gần nhất: ${h(la.reason || "")}</span></div>`;
+        return `<div class="plan-reason muted" data-act="noop" draggable="false"><span title="${h(la.reason || "")}">${h(outcomeMeta(la.outcome).label)} lần gần nhất: ${h(la.reason || "")}</span></div>`;
       }
       return "";
   }
@@ -101,6 +110,7 @@ function optionRow(m, item, o, idx) {
   const locked = item.state === "unconfirmed";
   const rank = o.rank === 0 ? "Chính" : `DP${o.rank}`;
   const notes = [];
+  if (cls?.is_parent_child) notes.push(parentChildNote(cls));
   if (o.stopped_reason) notes.push(`<span class="opt-note danger" title="${h(o.stopped_reason)}">Dừng: ${h(o.stopped_reason)}</span>`);
   for (const c of o.conflicts || []) notes.push(`<span class="opt-note warn">${h(c.label || "Trùng lịch")}</span>`);
   if (cls && !cls.parse_ok) notes.push(`<span class="opt-note warn">Lịch không đọc được</span>`);
@@ -109,10 +119,10 @@ function optionRow(m, item, o, idx) {
       notes.push(`<span class="opt-note warn" title="${h(msg)}">${h(msg)}</span>`);
     }
   }
-  const writeBlock = cls ? classWriteBlock(m, cls) : null;
+  const writeBlock = cls ? registerBlock(m, cls) : null;
   const canReg = !held && !m.regSet.has(o.class_id) && cls;
   const regBtn = canReg
-    ? `<button type="button" class="btn xs" data-act="register" data-class="${h(o.class_id)}" data-item="${h(item.id)}"${!m.write.register.ok || writeBlock ? ` disabled title="${h(writeBlock || m.write.register.reason)}"` : ` title="Hỏi server trước rồi mới gửi"`}>ĐK ngay</button>`
+    ? `<button type="button" class="btn xs" data-act="register" data-class="${h(o.class_id)}" data-item="${h(item.id)}" aria-label="ĐK ngay ${h(o.class_id)}"${writeBlock ? ` disabled title="${h(writeBlock)}"` : ` title="Hỏi server trước rồi mới gửi"`}>ĐK ngay</button>`
     : "";
   const dis = (cond, why) => (cond ? ` disabled title="${h(why)}"` : "");
   return `
@@ -122,7 +132,7 @@ function optionRow(m, item, o, idx) {
         <span class="opt-line1"><span class="mono">${h(shortCid(o.class_id))}</span>${o.course_id !== item.options[0].course_id ? ` <span class="opt-course">${h(o.course_name)}</span>` : ""} <span class="opt-sched">${h(scheduleText(cls))}</span></span>
         ${notes.length ? `<span class="opt-notes">${notes.join("")}</span>` : ""}
       </span>
-      <span class="opt-seat"><span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.long)}</span>${ageSpan(cls?.updated_at, m.staleAfter(cls), { cid: o.class_id, hideFresh: true })}</span>
+      <span class="opt-seat"><span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.long)}</span>${ageSpan(null, null, { cid: o.class_id, hideFresh: true, watched: true })}</span>
       <span class="opt-tools">
         <button type="button" class="rank-btn" data-act="opt-up" data-item="${h(item.id)}" data-idx="${idx}" aria-label="Đưa ${h(o.class_id)} lên hạng trên"${dis(idx === 0 || locked, idx === 0 ? "Đã ở hạng cao nhất" : "Mục đang khóa")}>↑</button>
         <button type="button" class="rank-btn" data-act="opt-down" data-item="${h(item.id)}" data-idx="${idx}" aria-label="Đưa ${h(o.class_id)} xuống hạng dưới"${dis(idx === n - 1 || locked, idx === n - 1 ? "Đã ở hạng thấp nhất" : "Mục đang khóa")}>↓</button>
@@ -153,13 +163,12 @@ function expandedHtml(m, item) {
 
   const real = [];
   if (heldCls && !m.destructiveAllLocked) {
-    const sw = m.write.transfer.locked && m.write.drop.locked;
-    real.push(`<button type="button" class="btn xs${sw ? " locked" : ""}" data-act="swap" data-class="${h(heldCls.class_id)}" data-item="${h(item.id)}"${locked ? " disabled" : ""}>${sw ? "Đổi lớp (khóa)" : "Đổi lớp…"}</button>`);
-    real.push(`<button type="button" class="btn xs${m.write.drop.locked ? " locked" : " danger-outline"}" data-act="drop" data-class="${h(heldCls.class_id)}" data-item="${h(item.id)}"${locked ? " disabled" : ""}>${m.write.drop.locked ? "Hủy lớp (khóa)" : "Hủy lớp đang giữ…"}</button>`);
+    real.push(registeredWriteButton(m, "swap", heldCls, "Đổi lớp…", "Đổi lớp (khóa)", item.id));
+    real.push(registeredWriteButton(m, "drop", heldCls, "Hủy lớp đang giữ…", "Hủy lớp (khóa)", item.id));
   }
   return `
   ${reasonLine(m, item, true)}
-  <div class="plan-expand">
+  <div class="plan-expand" data-act="noop" draggable="false">
     <div class="opt-table">${item.options.map((o, i) => optionRow(m, item, o, i)).join("")}</div>
     <div class="plan-controls">
       <div class="seg-toggle" role="group" aria-label="Chế độ của mục">
@@ -219,11 +228,16 @@ function rowHtml(m, item, count) {
   const stateHtml = CALM_STATES.has(item.state)
     ? `<span class="state-plain st-${item.state}">${h(meta.label)}</span>`
     : `<span class="badge ${meta.cls}">${h(meta.label)}</span>`;
+  const panelId = `plan-panel-${item.id}`;
+  const chain = !sel && !PROBLEM_STATES.has(item.state)
+    ? `<span class="opt-chain">${item.options.map((o) => optChip(m, item, o)).join(`<span class="opt-sep" aria-hidden="true">›</span>`)}</span>`
+    : "";
   return `
-  <div class="plan-row state-${item.state}${sel ? " is-selected" : ""}" data-item="${h(item.id)}" data-act="select-item" draggable="true" tabindex="0"
-    aria-expanded="${sel}" aria-label="Mục #${pos}: ${h(primary?.course_name || "")}, ${h(meta.label)}">
-    <div class="plan-body">
-      <div class="plan-top">
+  <div class="plan-row state-${item.state}${sel ? " is-selected" : ""}" data-item="${h(item.id)}" draggable="true">
+    <div class="plan-head">
+      <button type="button" class="plan-toggle" data-act="select-item" data-item="${h(item.id)}" aria-expanded="${sel}" aria-controls="${h(panelId)}"
+        aria-label="Mục #${pos}: ${h(primary?.course_name || "")}, ${h(meta.label)}">
+      <span class="plan-top">
         <span class="rank-num" title="Thứ tự gửi. Kéo hàng để đổi, hoặc Alt+↑/↓">#${pos}</span>
         ${stateHtml}
         <span class="plan-course" title="${h(`${primary?.course_name || ""} · ${primary?.class_id || ""}`)}">${h(primary?.course_name || "")}</span>
@@ -231,18 +245,18 @@ function rowHtml(m, item, count) {
         ${item.mode === "notify" ? `<span class="badge mode-notify" title="Bot canh và báo, không gửi lệnh cho mục này">Chỉ báo</span>` : ""}
         ${confBadge}
         <span class="sum-spacer"></span>
-        ${om ? `<span class="badge mono ${om.cls}" title="${h(`Lần gửi gần nhất: ${om.label}${la.reason ? `: ${la.reason}` : ""}`)}">${h(om.code)}</span>` : ""}
+        ${om ? `<span class="badge ${om.cls}" data-outcome="${h(om.code)}" title="${h(`Lần gửi gần nhất: ${om.label}${la.reason ? `: ${la.reason}` : ""}`)}">${h(om.label)}</span>` : ""}
+      </span>
+      ${chain}
+      </button>
         ${sel ? `<span class="rank-arrows">
           <button type="button" class="rank-btn" data-act="move-up" data-item="${h(item.id)}" aria-label="Đưa mục #${pos} lên"${pos === 1 ? " disabled" : ""}>↑</button>
           <button type="button" class="rank-btn" data-act="move-down" data-item="${h(item.id)}" aria-label="Đưa mục #${pos} xuống"${pos === count ? " disabled" : ""}>↓</button>
         </span>` : ""}
-      </div>
-      ${sel
-        ? expandedHtml(m, item)
-        : PROBLEM_STATES.has(item.state)
-          ? reasonLine(m, item)
-          : `<div class="opt-chain">${item.options.map((o) => optChip(m, item, o)).join(`<span class="opt-sep" aria-hidden="true">›</span>`)}</div>`}
     </div>
+    ${sel
+      ? `<div class="plan-panel" id="${h(panelId)}">${expandedHtml(m, item)}</div>`
+      : `${PROBLEM_STATES.has(item.state) ? reasonLine(m, item) : ""}<div class="plan-panel" id="${h(panelId)}" hidden></div>`}
   </div>`;
 }
 
@@ -278,7 +292,7 @@ export function renderPlan(m) {
     </div>`);
   }
   if (!s.settings?.auto_register_enabled && ["open", "not_open_yet"].includes(s.gate?.status)) {
-    banners.push(`<div class="plain-banner" role="status"><span>Tự đăng ký đang TẮT: bot chỉ canh và báo, không tự gửi lệnh nào.</span><button type="button" class="btn xs" data-act="toggle-auto">Bật…</button></div>`);
+    banners.push(`<div class="plain-banner" role="status"><span>Tự đăng ký đang TẮT: bot chỉ canh và báo, không tự gửi lệnh nào.</span>${m.readOnly ? "" : `<button type="button" class="btn xs" data-act="toggle-auto">Bật…</button>`}</div>`);
   }
   for (const o of s.plan_other_semesters || []) {
     banners.push(`<div class="plain-banner" role="note"><span>${o.item_count} mục của ${h(semesterKeyLabel(o.semester_key))} được giữ nguyên nhưng đang ẩn và không được gửi.</span></div>`);
@@ -292,8 +306,8 @@ export function renderPlan(m) {
           <span class="muted">Lần gửi mới nhất</span>
           <span class="mono">${h(fmtClock(latestAttempt.fired_at || latestAttempt.intent_at))}</span>
           <span>${h(actionLabel(latestAttempt.action))} <span class="mono">${h(shortCid(latestAttempt.class_id))}</span></span>
-          <span class="badge mono ${om.cls}">${h(om.code)}</span>
-          <span class="plan-foot-msg">${h(latestAttempt.reason || "")}</span>
+          <span class="badge ${om.cls}" data-outcome="${h(om.code)}">${h(om.label)}</span>
+          <span class="plan-foot-msg"${latestAttempt.reason ? ` title="${h(latestAttempt.reason)}"` : ""}>${h(latestAttempt.reason || "")}</span>
         </button>`;
       })()
     : "";

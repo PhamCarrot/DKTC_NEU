@@ -9,7 +9,7 @@ import urllib.request
 from collections import deque
 
 from neu import discord as discord_mod
-from neu.notify.errors import RateLimited, retry_after_of
+from neu.notify.errors import DeliveryRejected, RateLimited, open_notification, permanent_http_error, retry_after_of
 
 log = logging.getLogger("neu.notify")
 
@@ -23,17 +23,23 @@ RATE_LIMIT_ATTEMPTS = 3
 
 
 def telegram_transport(token: str, chat_id: str, text: str) -> bool:
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=json.dumps({"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=json.dumps({"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with open_notification(req, timeout=15) as resp:
             return resp.status == 200
     except urllib.error.HTTPError as e:
-        if e.code == 429:
-            raise RateLimited(retry_after_of(e.headers, e.read())) from e
-        raise
+        with e:
+            if e.code == 429:
+                raise RateLimited(retry_after_of(e.headers, e.read(8192))) from None
+            if permanent_http_error(e.code):
+                raise DeliveryRejected(f"Telegram HTTP {e.code}") from None
+        return False
+    except Exception as e:
+        log.warning("Telegram gửi lỗi: %s", type(e).__name__)
+        return False
 
 
 def discord_transport(webhook: str, text: str) -> bool:
@@ -41,13 +47,14 @@ def discord_transport(webhook: str, text: str) -> bool:
 
 
 class _Entry:
-    __slots__ = ("kind", "text", "critical", "attempts")
+    __slots__ = ("kind", "text", "critical", "attempts", "ready_at")
 
     def __init__(self, kind: str | None, text: str, critical: bool):
         self.kind = kind
         self.text = text
         self.critical = critical
         self.attempts = 0
+        self.ready_at = 0.0
 
 
 class _Channel:
@@ -74,7 +81,7 @@ class _Channel:
                 self._critical.append(_Entry(kind, text, True))
             else:
                 last = self._normal[-1] if self._normal else None
-                if (kind in COALESCE_KINDS and last is not None and last.kind == kind
+                if (kind in COALESCE_KINDS and last is not None and not last.attempts and last.kind == kind
                         and len(last.text) + len(text) + 1 <= MAX_COALESCED_CHARS):
                     last.text += "\n" + text
                     self.stats["coalesced"] += 1
@@ -98,18 +105,21 @@ class _Channel:
     def _run(self) -> None:
         while True:
             with self._cv:
-                while not self._stop and not self._critical and not self._normal:
-                    self._cv.wait(1.0)
+                while not self._stop:
+                    now = time.monotonic()
+                    queues = [q for q in (self._critical, self._normal) if q]
+                    ready = next((q for q in queues if q[0].ready_at <= now), None)
+                    if ready is not None:
+                        entry = ready.popleft()
+                        break
+                    self._cv.wait(min(q[0].ready_at for q in queues) - now if queues else None)
                 if self._stop:
                     return
-                entry = self._critical.popleft() if self._critical else self._normal.popleft()
-            while True:
-                delay = self._deliver(entry)
-                if delay is None:
-                    break
+            delay = self._deliver(entry)
+            if delay is not None:
+                entry.ready_at = time.monotonic() + delay
                 with self._cv:
-                    if self._cv.wait_for(lambda: self._stop, timeout=delay):
-                        return
+                    (self._critical if entry.critical else self._normal).appendleft(entry)
 
     def _deliver(self, entry: _Entry) -> float | None:
         retry_after = None
@@ -117,6 +127,12 @@ class _Channel:
             result = self._send(entry.text)
         except RateLimited as e:
             result, retry_after = False, e.seconds
+            if e.remaining is not None:
+                entry.text = e.remaining
+        except DeliveryRejected:
+            with self._cv:
+                self.stats["failed"] += 1
+            return None
         except Exception as e:
             log.warning("gửi %s lỗi: %s", self.name, type(e).__name__)
             result = False
@@ -150,6 +166,10 @@ class Notifier:
             "telegram": _Channel("telegram", self._send_telegram, max_queue, **options),
             "discord": _Channel("discord", self._send_discord, max_queue, **options),
         }
+        self.refresh_configuration()
+
+    def refresh_configuration(self) -> None:
+        self._configured = (bool(self._telegram_target()), bool(self._discord_target()))
 
     def _secret(self, key: str) -> str | None:
         try:
@@ -181,9 +201,10 @@ class Notifier:
     def notify(self, kind: str, title: str, message: str = "", *, severity: str = "info") -> None:
         text = f"[DKTC_NEU] {title}" + (f"\n{message}" if message else "")
         critical = severity == "critical"
-        if self._telegram_target():
+        telegram, discord = self._configured
+        if telegram:
             self.channels["telegram"].put(text, critical, kind)
-        if self._discord_target():
+        if discord:
             self.channels["discord"].put(text, critical, kind)
 
     def test(self, timeout: float = 15.0) -> list[dict]:
@@ -209,6 +230,8 @@ class Notifier:
     def stop(self) -> None:
         for ch in self.channels.values():
             ch.stop()
+        for ch in self.channels.values():
+            ch._thread.join(timeout=2.0)
 
 
 def _safe(fn, *args) -> bool:

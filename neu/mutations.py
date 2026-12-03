@@ -81,7 +81,9 @@ class ReservationBook:
                 return "lịch không đọc được, không chứng minh được không trùng với lệnh đang bay"
             if _schedule.overlap_weeks(slots, r.slots):
                 return f"trùng giờ với lệnh đang bay cho {r.course}"
-        if used is not None and cap is not None:
+        if cap is not None:
+            if used is None:
+                return "chưa xác nhận được số tín chỉ đã đăng ký"
             if credits is None:
                 return "không rõ số tín chỉ của lớp, không chứng minh được không vượt trần"
             reserved = sum(r.credits for r in others)
@@ -126,6 +128,9 @@ class ReservationBook:
 
 def classify_write_response(status: int | None, message: str, *, json_ok: bool = True) -> tuple[str, str]:
     if status == 200:
+        kind = _adapter.classify_rejection(message)
+        if kind != "unknown":
+            return "rejected", kind
         if _adapter.success_body_says_failure(message):
             return "rejected", "fail_200"
         return "ok", "ok"

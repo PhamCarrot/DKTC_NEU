@@ -173,9 +173,7 @@ def destructive_locked_for(api_base: str, *, auto: bool = False) -> bool:
 
 
 def row_allows(row: dict | None, flag: str) -> bool:
-    if not isinstance(row, dict) or flag not in row or row[flag] is None:
-        return True
-    return bool(row[flag])
+    return isinstance(row, dict) and (row.get(flag) is None or bool(row[flag]))
 
 
 def is_parent_or_child(raw: dict | None) -> bool:

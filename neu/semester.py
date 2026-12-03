@@ -13,6 +13,7 @@ QUOTA_MAX_AGE = 10.0
 FLAG_REGIST = ("RegistAble", "IsInsert")
 FLAG_REMOVE = ("RegistAble", "IsDelete")
 FLAG_TRANSFER = ("RegistAble", "IsTranfer")
+QUOTA_FLAGS = (*FLAG_REGIST, "IsDelete", "IsTranfer", "isChanDSSVDK")
 
 
 def make_key(turn_id: Any, year_study: Any, term_id: Any) -> str:
@@ -65,6 +66,7 @@ class GateTracker:
         now = self._clock()
         with self._lock:
             previous = self._last_status
+            previous_payload = self.last_payload or {}
             self.last_observed_at = now
             self.last_http = http_status
             latched_now = False
@@ -78,42 +80,40 @@ class GateTracker:
             elif http_status == 200 and isinstance(payload, dict) and payload_key(payload):
                 self.last_kind, self.last_error, self.last_payload = "live", None, dict(payload)
                 self.last_live_at = now
-                turn = str(payload.get(adapter.F_QUOTA_TURN_ID)).strip()
-                q_sem = plan_semester_key(payload.get(adapter.F_QUOTA_YEAR), payload.get(adapter.F_QUOTA_TERM))
-                if self.open_turn is not None and turn != self.open_turn and self.latched is None:
-                    if (plan_semester is not None and q_sem == plan_semester
-                            and (self.open_semester is None or q_sem == self.open_semester)
-                            and not has_unconfirmed):
-                        turn_rollover = {"from_turn": self.open_turn, "to_turn": turn, "ts": now}
+                if self._status(plan_semester, now)["status"] == "open":
+                    turn = str(payload.get(adapter.F_QUOTA_TURN_ID)).strip()
+                    if self.open_turn is not None and (turn, plan_semester) != (self.open_turn, self.open_semester):
+                        change = {"from_turn": self.open_turn, "to_turn": turn, "ts": now}
+                        if plan_semester == self.open_semester and not has_unconfirmed:
+                            turn_rollover = change
+                        else:
+                            self.latched = "turn_changed"
+                            self.change_details = change
+                            latched_now = True
+                    if not latched_now:
                         self.open_turn = turn
-                        self.open_semester = q_sem
-                    else:
-                        self.latched = "turn_changed"
-                        self.change_details = {"from_turn": self.open_turn, "to_turn": turn, "ts": now}
-                        latched_now = True
-                elif self.open_turn == turn and self.latched is None:
-                    self.open_semester = q_sem
-                if self.open_turn is None:
-                    self.open_turn = turn
-                    self.open_semester = q_sem
+                        self.open_semester = plan_semester
             else:
                 self.last_kind = "invalid"
                 self.last_error = f"quota HTTP {http_status} không hợp lệ hoặc thiếu IdDot/YearStudy/TermID"
                 self.last_payload = payload if isinstance(payload, dict) else None
             status = self._status(plan_semester, now)["status"]
+            current_payload = self.last_payload or {}
             self._last_status = status
             return {"status": status, "previous": previous, "changed": status != previous,
+                    "flags_changed": any(previous_payload.get(f) != current_payload.get(f) for f in QUOTA_FLAGS),
                     "opened": status == "open" and previous != "open", "latched_now": latched_now,
                     "turn_rollover": turn_rollover}
 
-    def acknowledge(self) -> None:
+    def acknowledge(self, plan_semester: str | None) -> None:
         with self._lock:
             self.latched = None
             self.change_details = None
-            if self.last_payload:
+            self.open_turn = None
+            self.open_semester = None
+            if self.last_payload and self._status(plan_semester, self._clock())["status"] == "open":
                 self.open_turn = str(self.last_payload.get(adapter.F_QUOTA_TURN_ID)).strip()
-                self.open_semester = plan_semester_key(self.last_payload.get(adapter.F_QUOTA_YEAR),
-                                                       self.last_payload.get(adapter.F_QUOTA_TERM))
+                self.open_semester = plan_semester
 
     def quota_semester(self) -> str | None:
         with self._lock:
@@ -198,4 +198,10 @@ class GateTracker:
         now = self._clock()
         with self._lock:
             st = self._status(plan_semester, now)
-            return bool(st["allow"].get(action)), st["reason"]
+            allowed = bool(st["allow"].get(action))
+            if st["status"] == "open" and not allowed:
+                if action == "remove":
+                    return False, "Đợt hiện tại tắt quyền hủy lớp (IsDelete=false)."
+                if action == "transfer":
+                    return False, "Đợt hiện tại tắt quyền chuyển nhóm (IsTranfer=false)."
+            return allowed, st["reason"]

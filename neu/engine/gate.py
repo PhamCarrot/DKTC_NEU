@@ -14,16 +14,13 @@ log = logging.getLogger("neu.gate")
 
 QUOTA_INTERVAL = 1.0
 REGISTERED_INTERVAL = 30.0
-EVIDENCE_PII_KEYS = frozenset({
-    "RandID", "DebtFee", "IsSinhVienNoPhi", "StudentID", "StudentName", "FullName",
-    "Token", "RefreshToken", "AccessToken",
-})
-
-
 def _sanitize_evidence_payload(payload: dict | None) -> dict | None:
     if not isinstance(payload, dict):
-        return payload
-    return {k: v for k, v in payload.items() if k not in EVIDENCE_PII_KEYS}
+        return None
+    keys = ("IdDot", "YearStudy", "TermID", "RegistAble", "IsInsert", "IsDelete", "IsTranfer", "isChanDSSVDK")
+    return {k: v for k in keys if (v := payload.get(k)) is not None
+            and (isinstance(v, (int, bool)) or isinstance(v, str) and len(v) <= 20
+                 and all(c in "0123456789-HKhk" for c in v))}
 
 
 class GateMixin:
@@ -31,35 +28,34 @@ class GateMixin:
     FALSE_OPEN_MAX = 30
 
     def poll_quota(self) -> dict:
-        session = self.session
-        program = self.program_id()
+        context = self.read_context()
+        session, program, semester, _generation = context
         if session is None or not program:
             return self.gate_state()
-        has_unconfirmed = bool(self.reconciler.pending())
+        fault = None
         try:
             r = session.read("GET", adapter.EP_QUOTA, params={"StudyProgramID": program}, priority=PRIO_QUOTA)
-            if r.status == 204:
-                obs = self.gate.observe(http_status=204, plan_semester=self.semester_key(),
-                                        has_unconfirmed=has_unconfirmed)
-            elif r.status == 200 and r.json_ok and isinstance(r.data, dict):
-                obs = self.gate.observe(http_status=200, payload=r.data, plan_semester=self.semester_key(),
-                                        has_unconfirmed=has_unconfirmed)
-            else:
-                obs = self.gate.observe(http_status=r.status, payload=None,
-                                        error=f"HTTP {r.status}" + ("" if r.json_ok else " (không phải JSON)"),
-                                        plan_semester=self.semester_key(), has_unconfirmed=has_unconfirmed)
-        except (PortalNotSent, PortalAmbiguous) as e:
-            obs = self.gate.observe(http_status=None, error=str(e), plan_semester=self.semester_key(),
-                                    has_unconfirmed=has_unconfirmed)
-            self._check_circuit()
-        except (AuthLocked, AuthRejected, RuntimeError) as e:
-            obs = self.gate.observe(http_status=None, error=f"đăng nhập lại lỗi: {e}", plan_semester=self.semester_key(),
-                                    has_unconfirmed=has_unconfirmed)
-            self._on_runtime_auth_failure(e)
-        self.store.record_sync("quota", ok=self.gate.last_kind in ("live", "empty"), http_status=self.gate.last_http,
-                               error=self.gate.last_error)
-        self.on_quota(obs)
-        return self.gate_state()
+            payload = r.data if r.status == 200 and r.json_ok and isinstance(r.data, dict) else None
+            error = None if payload is not None or r.status == 204 else (
+                f"HTTP {r.status}" + ("" if r.json_ok else " (không phải JSON)"))
+            observation = {"http_status": r.status, "payload": payload, "error": error}
+        except (PortalNotSent, PortalAmbiguous, AuthLocked, AuthRejected, RuntimeError) as e:
+            fault = e
+            observation = {"http_status": None, "error": type(e).__name__}
+
+        with self.lock:
+            if self._stopping.is_set() or context != self.read_context():
+                return self.gate_state()
+            obs = self.gate.observe(**observation, plan_semester=semester,
+                                    has_unconfirmed=bool(self.reconciler.pending()))
+            if isinstance(fault, (PortalNotSent, PortalAmbiguous)):
+                self._check_circuit()
+            elif fault is not None:
+                self._on_runtime_auth_failure(fault)
+            self.store.record_sync("quota", ok=self.gate.last_kind in ("live", "empty"), http_status=self.gate.last_http,
+                                   error=self.gate.last_error, semester_key=semester)
+            self.on_quota(obs)
+            return self.gate_state()
 
     def on_quota(self, obs: dict) -> None:
         if obs.get("changed"):
@@ -74,7 +70,7 @@ class GateMixin:
                                  title="Quota thuộc học kỳ khác học kỳ đang soạn", message=gate["reason"],
                                  action_hint="gate_ack", dismissible=False)
             elif obs.get("previous") == "semester_mismatch":
-                self.clear_alert("gate-semester-mismatch")
+                self.try_clear_alert("gate-semester-mismatch")
             with self._burst_lock:
                 definite_before = self._last_definite_gate
                 if obs["status"] != "unknown":
@@ -89,9 +85,12 @@ class GateMixin:
                     self.watch.wake()
                 if self.gate_loop:
                     self.gate_loop.request_sync()
-                self.on_gate_opened()
+        elif obs.get("flags_changed") and not obs.get("turn_rollover"):
+            self.publish("gate", self.gate_state())
         if obs.get("turn_rollover"):
             ro = obs["turn_rollover"]
+            self.full_marks.clear()
+            self._unknown_retries.clear()
             gate = self.gate_state()
             self.publish("gate", gate)
             self.store.record_evidence("quota_transition", {"from": obs.get("previous"), "to": obs["status"],
@@ -108,7 +107,6 @@ class GateMixin:
                     self.watch.wake()
                 if self.gate_loop:
                     self.gate_loop.request_sync()
-                self.on_gate_opened()
         if obs.get("latched_now"):
             gate = self.gate_state()
             self.raise_alert("gate-turn-changed", severity="critical", kind="turn_changed",
@@ -116,6 +114,9 @@ class GateMixin:
                              action_hint="gate_ack", dismissible=False)
             self.notifier.notify("turn_changed", "Đợt đăng ký đổi, bot khóa lệnh tự động", gate["reason"],
                                  severity="critical")
+        if (obs.get("changed") or obs.get("turn_rollover")) and any(
+                item["state"] == "unconfirmed" for item in self._active_items()):
+            self._publish_plan()
 
     @staticmethod
     def _new_burst(active: bool) -> dict:
@@ -124,19 +125,20 @@ class GateMixin:
                 "probe": {"active": False, "attempts": 0, "max_attempts": 30, "target_item_id": None,
                           "last_message": None, "last_sent_at": 0.0}}
 
-    def on_gate_opened(self) -> None:
-        threading.Thread(target=self._gate_baseline, name="gate-baseline", daemon=True).start()
+    def registered_context(self) -> tuple:
+        return self.gate.turn_id(), self.program_id(), self.semester_key()
 
     def _gate_baseline(self) -> None:
-        try:
-            self.registered_sync.read_now()
-        except Exception:
-            log.exception("đọc mốc lớp đã đăng ký lỗi")
-        with self._burst_lock:
+        snap = self.registered_sync.read_now()
+        with self.lock, self._burst_lock:
+            if not snap.valid or snap.context != self.registered_context() or self.gate_state()["status"] != "open":
+                return
             self.burst["baseline_done"] = True
         self.decider.kick()
 
     def on_gate_left_open(self) -> None:
+        self.full_marks.clear()
+        self._unknown_retries.clear()
         with self._burst_lock:
             self.burst = self._new_burst(active=False)
         self.publish("gate", self.gate_state())
@@ -157,6 +159,17 @@ class GateMixin:
     def probe_state(self) -> dict:
         with self._burst_lock:
             return dict(self.burst["probe"])
+
+    def retarget_probe(self, previous: str | None, target: str | None) -> dict:
+        with self._burst_lock:
+            probe = self.burst["probe"]
+            changed = probe["active"] and probe["target_item_id"] == previous
+            if changed:
+                probe.update(active=target is not None, target_item_id=target, last_sent_at=0.0)
+            result = dict(probe)
+        if changed:
+            self.publish("gate", self.gate_state())
+        return result
 
     def probe_may_send(self, item_id: str) -> bool:
         with self._burst_lock:
@@ -229,11 +242,12 @@ class GateMixin:
             year, term = q.get(adapter.F_QUOTA_YEAR), q.get(adapter.F_QUOTA_TERM)
             if not year or not term:
                 raise ApiError(409, "nothing_to_acknowledge", "Không có học kỳ nào của quota để chuyển sang.")
-            self.store.set_setting("semester", {"year_study": str(year), "term_id": str(term)})
-            self.seats.clear()
+            with self.lock:
+                self.store.set_setting("semester", {"year_study": str(year), "term_id": str(term)})
+                self._reset_plan_samples()
         elif status != "turn_changed":
             raise ApiError(409, "nothing_to_acknowledge", "Cổng không ở trạng thái cần xác nhận.")
-        self.gate.acknowledge()
+        self.gate.acknowledge(self.semester_key())
         for alert in self.alerts():
             if alert["kind"] in ("turn_changed", "semester_mismatch"):
                 self.clear_alert(alert["id"])
@@ -262,7 +276,7 @@ class GateLoop:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(5)
+        self._thread.join()
 
     def request_sync(self) -> None:
         self._last_sync = 0.0
@@ -285,7 +299,8 @@ class GateLoop:
         state = rt.poll_quota()
         if state["status"] != "open":
             return
-        if time.monotonic() - self._last_sync >= self.registered_interval:
+        if (not rt.burst_ready() or not rt.registered_sync_view()["valid"]
+                or time.monotonic() - self._last_sync >= self.registered_interval):
             self._last_sync = time.monotonic()
-            rt.registered_sync.read_now()
+            rt._gate_baseline()
         rt.reconcile_tick()

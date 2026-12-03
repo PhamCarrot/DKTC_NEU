@@ -1,8 +1,8 @@
 # DKTC_NEU
 
-Ứng dụng chạy cục bộ trên máy cá nhân giúp sinh viên NEU soạn lịch học, canh ghế trống theo thời gian thực và gửi đăng ký trên cổng tín chỉ `tinchi.neu.edu.vn`.
+DKTC_NEU giúp bạn soạn thời khóa biểu, theo dõi ghế trống và đăng ký lớp trên cổng tín chỉ NEU. App chạy trên máy của bạn và lưu kế hoạch theo từng học kỳ.
 
-> **Trạng thái hiện tại:** Toàn bộ luồng đọc (đăng nhập, đọc chương trình/học kỳ, danh mục môn, chỉ tiêu/trạng thái cổng, danh sách đã đăng ký) đã đối chiếu trực tiếp với cổng NEU thật. Các lệnh ghi chưa từng được thử trực tiếp trên cổng trường; tính năng hủy lớp và chuyển nhóm bằng cổng thật hiện **khóa cứng** trên nhánh chính (xem thêm trong nhánh `test_final` nếu cần thử nghiệm thực tế).
+Đường đọc khi cổng mở đã được đối chiếu với dữ liệu thật. Các luồng gửi đăng ký mới được kiểm trên cổng mô phỏng. Lần đầu dùng tài khoản thật, hãy thử ở chế độ chỉ đọc. Hủy và chuyển lớp trên cổng NEU đang bị khóa.
 
 ## Cài đặt và chạy (Windows)
 
@@ -16,7 +16,7 @@ python -m venv .venv
 
 Mặc định giao diện web mở tại `http://127.0.0.1:8788`.
 
-Nếu muốn chạy thử hoàn toàn an toàn trên tài khoản thật (chỉ đọc dữ liệu, chặn mọi request ghi ở tầng `PortalClient`):
+Để dùng tài khoản thật ở chế độ chỉ đọc, chạy lệnh dưới đây. `PortalClient` sẽ chặn các request ghi.
 
 ```powershell
 .\.venv\Scripts\python.exe app.py --port 8788 --data-dir data-real --secret-store memory --read-only
@@ -24,12 +24,12 @@ Nếu muốn chạy thử hoàn toàn an toàn trên tài khoản thật (chỉ 
 
 Các tùy chọn khởi động khác của `app.py`: `--port`, `--data-dir`, `--api-base`, `--secret-store (keyring|memory)`, `--read-only`. Có thể dùng `supervise.py` để tự động khởi động lại tiến trình khi cần.
 
-## Quy trình sử dụng nhanh
+## Soạn lịch và đăng ký
 
-1. Đăng nhập tài khoản sinh viên, chọn chương trình đào tạo và học kỳ đang soạn.
-2. Chọn các môn học trên lưới tuần hoặc từ danh mục để thêm vào kế hoạch (một lớp chính và danh sách dự phòng theo thứ tự ưu tiên), kèm hai mốc lịch đăng ký `18 -> 25` tín chỉ nếu có.
-3. Chọn chế độ **Chỉ báo** để nhận thông báo khi có chỗ, hoặc bật **Tự đăng ký** (mặc định tắt) khi đã kiểm tra kỹ lịch và giới hạn tín chỉ.
-4. Theo dõi kết quả ở tab **Nhật ký gửi**. Nếu có lệnh rơi vào trạng thái **Chưa xác nhận** (do timeout, chuyển đợt hoặc lỗi mạng), kiểm tra lại trực tiếp trên cổng trường trước khi mở khóa mục.
+1. Đăng nhập bằng tài khoản sinh viên rồi chọn đúng chương trình đào tạo và học kỳ.
+2. Thêm lớp từ lưới tuần hoặc Danh mục. Mỗi mục có một lớp chính và các lớp dự phòng xếp theo thứ tự bạn muốn. Nếu trường chia đợt theo mức 18 và 25 tín chỉ, đặt hai mốc trong **Lịch đăng ký**.
+3. Mục **Chỉ báo** theo dõi ghế trống. Để bot gửi lệnh, chọn **Tự động** cho từng mục, bật công tắc **Tự đăng ký** và giữ app chạy. Công tắc này mặc định tắt.
+4. Xem kết quả trong **Nhật ký gửi**. Với lệnh **Chưa xác nhận**, hãy kiểm tra danh sách lớp trên cổng NEU trước khi thử lại. Nếu app báo lệnh cũ thiếu chương trình học, xác nhận kết quả của từng lệnh trong Nhật ký gửi.
 
 ## Tài liệu kỹ thuật
 

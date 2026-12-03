@@ -3,21 +3,27 @@ import {
   ageSpan,
   ageText,
   classConflicts,
+  dropBlock,
   fmtAge,
   fmtClock,
   fmtDateTime,
   fmtNum,
+  gateMeta,
   h,
   isConflictFree,
+  registerBlock,
   scheduleText,
   seatMeta,
   semesterKeyLabel,
   semesterLabel,
   shortCid,
+  swapBlock,
+  swapNeedsWarning,
+  swapTarget,
   validateCreditSchedule,
 } from "./model.js";
-import { serverNow } from "./store.js";
-import { backupSelect, registerButton } from "./render-tabs.js";
+import { ROW_LIMIT, serverNow } from "./store.js";
+import { backupSelect, moreButton, parentChildNote, registerButton, techDetails } from "./render-tabs.js";
 
 // --- Slot picker drawer --------------------------------------------------------------
 
@@ -26,7 +32,7 @@ function pickerCandidates(m, p) {
   const forItem = p.forItemId ? m.itemById(p.forItemId) : null;
   switch (p.mode) {
     case "slot":
-      return all.filter((c) => c.parse_ok && (c.slots || []).some((s) => s.day === p.day && s.periods.includes(p.period)));
+      return all.filter((c) => c.parse_ok && (c.slots || []).some((s) => s.day === p.day && s.periods?.some((n) => n >= p.period && n <= (p.periodEnd ?? p.period))));
     case "course": {
       const course = forItem?.options[0]?.course_id;
       return all.filter((c) => c.course_id === course);
@@ -56,25 +62,25 @@ function pickerRow(m, cls, p, forItem) {
   let plan;
   if (ref) {
     plan = `<span class="muted">Đã ở mục #${ref.item.position + 1} (${ref.opt.rank === 0 ? "lớp chính" : `DP${ref.opt.rank}`})</span>
-      <button type="button" class="btn xs ghost" data-act="show-item" data-item="${h(ref.item.id)}">Xem mục</button>`;
+      <button type="button" class="btn xs ghost" data-act="show-item" data-item="${h(ref.item.id)}" aria-label="${h(`Xem mục #${ref.item.position + 1} ${cls.class_id}`)}">Xem mục</button>`;
   } else if (forItem) {
-    plan = `<button type="button" class="btn xs primary" data-act="add-backup-for" data-item="${h(forItem.id)}" data-class="${h(cls.class_id)}"${forItem.state === "unconfirmed" ? " disabled" : ""}>Thêm làm DP${forItem.options.length} cho #${forItem.position + 1}</button>
-      <button type="button" class="btn xs" data-act="add-item" data-class="${h(cls.class_id)}">Đặt làm mục mới</button>`;
+    plan = `<button type="button" class="btn xs primary" data-act="add-backup-for" data-item="${h(forItem.id)}" data-class="${h(cls.class_id)}"${forItem.state === "unconfirmed" ? " disabled" : ""} aria-label="${h(`Thêm làm DP${forItem.options.length} cho #${forItem.position + 1} ${cls.class_id}`)}">Thêm làm DP${forItem.options.length} cho #${forItem.position + 1}</button>
+      <button type="button" class="btn xs" data-act="add-item" data-class="${h(cls.class_id)}" aria-label="${h(`Đặt làm mục mới ${cls.class_id}`)}">Đặt làm mục mới</button>`;
   } else {
-    plan = `<button type="button" class="btn xs primary" data-act="add-item" data-class="${h(cls.class_id)}">Đặt làm mục mới</button>${backupSelect(m, cls, `pk-${cls.class_id}`)}`;
+    plan = `<button type="button" class="btn xs primary" data-act="add-item" data-class="${h(cls.class_id)}" aria-label="${h(`Đặt làm mục mới ${cls.class_id}`)}">Đặt làm mục mới</button>${backupSelect(m, cls, `pk-${cls.regist_type ?? ""}-${cls.class_id}`)}`;
   }
   return `<div class="picker-item ${rowCls}" data-class="${h(cls.class_id)}">
     <div class="picker-top">
       <span class="plan-course">${h(cls.course_name)}</span>
       <span class="mono">${h(cls.class_id)}</span>
-      <span class="type-tag">${h(cls.regist_type)}</span>
+      <span class="type-tag">${h(cls.regist_type ?? "—")}</span>
       <span class="muted">${h(cls.credits)} TC</span>
       <span class="sum-spacer"></span>
       <span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.long)}</span>
-      ${ageSpan(cls.updated_at, m.staleAfter(cls), { cid: cls.class_id })}
+      ${ageSpan(null, null, { cid: cls.class_id, watched: m.watched.has(cls.class_id) })}
     </div>
-    <div class="picker-meta">${h(scheduleText(cls))} · ${h(cls.professor)} · ${h(cls.group_path)}</div>
-    ${conf.length ? `<div class="cell-notes">${conf.map((c) => `<span class="opt-note ${c.tone}">${h(c.label)}</span>`).join("")}</div>` : ""}
+    <div class="picker-meta">${h(scheduleText(cls))} · ${h(cls.professor ?? "—")} · ${h(cls.group_path)}</div>
+    ${conf.length || cls.is_parent_child ? `<div class="cell-notes">${parentChildNote(cls)}${conf.map((c) => `<span class="opt-note ${c.tone}">${h(c.label)}</span>`).join("")}</div>` : ""}
     <div class="picker-actions">
       <span class="action-sep"><span class="group-label">Kế hoạch</span>${plan}</span>
       <span class="action-sep"><span class="group-label">Gửi thật</span>${registerButton(m, cls, { itemId: ref?.item.id })}</span>
@@ -95,11 +101,11 @@ export function renderDrawer(m) {
     if (q && !`${c.class_id} ${c.course_name} ${c.professor}`.toLowerCase().includes(q)) return false;
     return true;
   });
-  list.sort((a, b) => a.course_name.localeCompare(b.course_name, "vi") || a.class_id.localeCompare(b.class_id));
+  list.sort((a, b) => (a.course_name || "").localeCompare(b.course_name || "", "vi") || a.class_id.localeCompare(b.class_id));
 
   const title =
     p.mode === "slot"
-      ? `${dayLabel(p.day)} · tiết ${p.period}${PERIOD_TIMES[p.period] ? ` (${PERIOD_TIMES[p.period]})` : ""}`
+      ? `${dayLabel(p.day)} · tiết ${p.period}${p.periodEnd > p.period ? `–${p.periodEnd}` : PERIOD_TIMES[p.period] ? ` (${PERIOD_TIMES[p.period]})` : ""}`
       : p.mode === "course"
         ? `Các lớp của ${forItem?.options[0]?.course_name || "môn"}`
         : p.mode === "unparsed"
@@ -151,7 +157,7 @@ export function renderDrawer(m) {
         <label class="toggle-inline"><input type="checkbox" id="picker-noconf" data-change="picker-noconf"${p.hideConflicts ? " checked" : ""}> Không trùng lịch</label>
       </div>
       <div class="drawer-body" data-scroll-key="drawer">
-        ${list.length ? list.map((c) => pickerRow(m, c, p, forItem)).join("") : `<p class="section-empty">${total ? "Không có lớp nào khớp bộ lọc." : "Không có lớp nào học vào ca này."}</p>`}
+        ${list.length ? `${list.slice(0, p.limit || ROW_LIMIT).map((c) => pickerRow(m, c, p, forItem)).join("")}${list.length > (p.limit || ROW_LIMIT) ? moreButton("picker-more", Math.min(list.length, p.limit || ROW_LIMIT), list.length) : ""}` : `<p class="section-empty">${total ? "Không có lớp nào khớp bộ lọc." : "Không có lớp nào học vào ca này."}</p>`}
       </div>
     </aside>
   </div>`;
@@ -161,49 +167,51 @@ export function renderDrawer(m) {
 
 function classSummary(m, cls) {
   const sm = seatMeta(cls);
+  const cid = cls.class_id;
   return `<div class="class-summary">
-    <div><strong>${h(cls.course_name)}</strong> <span class="mono">${h(cls.class_id)}</span> <span class="type-tag">${h(cls.regist_type)}</span> <span class="muted">${h(cls.credits)} TC</span></div>
+    <div><strong>${h(cls.course_name)}</strong> <span class="mono">${h(cls.class_id)}</span> <span class="type-tag">${h(cls.regist_type ?? "—")}</span> <span class="muted">${h(cls.credits)} TC</span></div>
     <div class="muted">${h(scheduleText(cls))} · ${h(cls.professor || "")}</div>
-    <div><span class="seat seat-${sm.tone}">${h(sm.long)}</span> <span class="muted">mẫu ghế</span> ${ageSpan(cls.updated_at, m.staleAfter(cls), { cid: cls.class_id })}</div>
+    <div><span class="seat seat-${sm.tone}">${h(sm.long)}</span> <span class="muted">mẫu ghế</span> ${ageSpan(null, null, { cid, watched: m.watched.has(cid) })}</div>
   </div>`;
 }
 
 function outcomeBox(a) {
   const om = outcomeMeta(a.outcome);
   const text = {
-    verified: "Readback thấy đúng lớp trên portal.",
+    verified: "Đọc lại danh sách lớp đã đăng ký và thấy đúng lớp trên portal.",
     rejected: "Portal từ chối lệnh này.",
     blocked: "Bot tự chặn, lệnh chưa rời máy.",
-    unconfirmed: "Đã gửi nhưng chưa biết kết quả. Lệnh có thể đã thành công: đừng đăng ký lại. Bot đang đối soát bằng readback.",
+    unconfirmed: "Đã gửi nhưng chưa biết kết quả. Lệnh có thể đã thành công: đừng đăng ký lại. Bot đang đối soát bằng cách đọc lại danh sách lớp đã đăng ký.",
   }[a.outcome] || "Đang chờ kết quả.";
   const tone = { verified: "ok", rejected: "danger", blocked: "neutral", unconfirmed: "warn" }[a.outcome] || "";
   return `<div class="precheck-box ${tone}" role="status">
-    <div><span class="badge ${om.cls}">${h(om.label)}</span> ${h(actionLabel(a.action))} <span class="mono">${h(a.class_id)}</span></div>
+    <div><span class="badge ${om.cls}" data-outcome="${h(om.code)}">${h(om.label)}</span> ${h(actionLabel(a.action))} <span class="mono">${h(a.class_id)}</span></div>
     <span>${h(text)}</span>
     ${a.reason ? `<span class="verbatim">${h(a.reason)}</span>` : ""}
-    <span class="muted mono">${a.http_status != null ? `HTTP ${a.http_status} · ` : ""}${a.fired_at ? `${a.latency_ms} ms` : "không gửi"}</span>
+    ${techDetails([a.http_status != null ? `HTTP ${a.http_status}` : "", a.latency_ms != null ? `${a.latency_ms} ms` : a.fired_at ? "đã gửi" : "chưa có"], `outcome-${a.attempt_id}`)}
   </div>`;
 }
 
-function frame({ title, body, foot, danger = false, wide = false, formSubmit = null }) {
-  const inner = `<div class="modal-body">${body}</div><div class="modal-foot">${foot}</div>`;
+function frame({ title, body, foot, danger = false, wide = false, formSubmit = null, sending = false }) {
+  const footer = sending ? foot.replaceAll('data-act="close-modal"', 'data-act="close-modal" disabled') : foot;
+  const inner = `<div class="modal-body" data-scroll-key="modal-body">${body}</div><div class="modal-foot">${footer}</div>`;
   return `<div class="modal-backdrop" data-act="modal-backdrop">
     <div class="modal-box${danger ? " danger-border" : ""}${wide ? " wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="modal-title" data-act="noop">
-      <div class="modal-head"><h3 id="modal-title">${h(title)}</h3><button type="button" class="icon-btn" data-act="close-modal" aria-label="Đóng (Esc)" title="Đóng (Esc)">×</button></div>
+      <div class="modal-head"><h3 id="modal-title">${h(title)}</h3><button type="button" class="icon-btn" data-act="close-modal"${sending ? " disabled" : ""} aria-label="Đóng (Esc)" title="Đóng (Esc)">×</button></div>
       ${formSubmit ? `<form data-submit="${h(formSubmit)}">${inner}</form>` : inner}
     </div>
   </div>`;
 }
 
 function registerModal(m, md) {
-  const cls = m.classById.get(md.classId);
+  const cls = m.classById.get(md.classId) || md.cls;
   if (!cls) return "";
   let box = "";
   let foot = `<button type="button" class="btn" data-act="close-modal" data-autofocus>Đóng</button>`;
   if (md.phase === "checking") {
     box = `<div class="precheck-box" role="status"><strong>Đang hỏi server…</strong><span>Chỉ đọc, chưa gửi gì.</span></div>`;
   } else if (md.phase === "error") {
-    box = `<div class="precheck-box danger" role="alert"><strong>Không hỏi được server</strong><span>${h(md.error)}</span></div>`;
+    box = `<div class="precheck-box danger" role="alert"><strong>${md.errorStage === "write" ? "Không nhận được kết quả đăng ký" : "Không hỏi được server"}</strong><span>${h(md.error)}</span></div>`;
   } else if (md.phase === "ready" || md.phase === "sending") {
     const pre = md.pre;
     const lines = [];
@@ -215,16 +223,20 @@ function registerModal(m, md) {
     if (!sc.is_conflict) for (const c of lc.conflicts || []) lines.push(`Kiểm tra cục bộ: trùng lịch với ${c}`);
     if (!lc.parse_ok) lines.push("Lịch lớp này không đọc được, không kiểm được trùng lịch.");
     if (lc.is_parent_child) lines.push("Lớp có lớp con thực hành/bài tập; app chặn gửi cả tay lẫn tự động.");
-    if (lc.credit_note) lines.push(`Tín chỉ: ${lc.credit_note}${lc.credit_exceeded ? " (vượt trần)" : ""}`);
+    if (lc.credit_note) lines.push(`Tín chỉ: ${lc.credit_note}${lc.credit_exceeded ? " (vượt trần, không thể gửi)" : ""}`);
     if (lc.empty == null) lines.push("Không rõ số ghế.");
     const issues = !pre.ok;
-    const tone = !pre.gate_open ? "neutral" : sc.is_conflict || sc.is_full || lc.credit_exceeded ? "danger" : issues ? "warn" : "ok";
+    const tone = !pre.gate_open ? "neutral" : sc.is_conflict || sc.is_full || lc.credit_exceeded || lc.credit_unknown ? "danger" : issues ? "warn" : "ok";
+    const heading = !pre.gate_open ? "Chưa gửi được" : !issues ? "Server báo hợp lệ"
+      : sc.is_conflict || sc.is_full ? "Server báo có vấn đề" : "Kiểm tra cục bộ có cảnh báo";
     box = `<div class="precheck-box ${tone}" role="status">
-      <strong>${!pre.gate_open ? "Chưa gửi được" : issues ? "Server báo có vấn đề" : "Server báo hợp lệ"}</strong>
+      <strong>${heading}</strong>
       ${lines.map((l) => `<span>${h(l)}</span>`).join("")}
     </div>`;
     const sending = md.phase === "sending";
-    if (pre.gate_open) {
+    const reason = !sending && registerBlock(m, cls);
+    if (reason) box += `<div class="precheck-box warn" role="status">${h(reason)}</div>`;
+    if (pre.gate_open && !reason && !lc.credit_exceeded && !lc.credit_unknown && !lc.is_parent_child) {
       foot = issues
         ? `<button type="button" class="btn" data-act="close-modal" data-autofocus>Không gửi</button>
            <button type="button" class="btn warn" data-act="register-send"${sending ? " disabled" : ""}>${sending ? "Đang gửi…" : "Vẫn gửi đăng ký"}</button>`
@@ -237,21 +249,23 @@ function registerModal(m, md) {
   }
   return frame({
     title: "Đăng ký ngay",
+    sending: md.phase === "sending",
     body: `${classSummary(m, cls)}<p class="consequence">Gửi <strong>một lệnh đăng ký thật</strong> tới portal. Trước đó bot hỏi server xem lớp còn chỗ và kiểm tra lịch cục bộ.</p>${box}`,
     foot,
   });
 }
 
 function dropModal(m, md) {
-  const cls = m.classById.get(md.classId);
-  if (!cls) return "";
-  const ref = m.itemOf(cls.class_id);
   if (md.phase === "done") {
     return frame({ title: "Kết quả hủy lớp", body: outcomeBox(md.attempt), foot: `<button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>` });
   }
+  const cls = m.classById.get(md.classId) || md.cls;
+  const ref = m.itemOf(cls.class_id);
   const sending = md.phase === "sending";
+  const reason = !sending && (dropBlock(m, cls) || (!m.regSet.has(cls.class_id) && "Lớp này không còn trong danh sách đã đăng ký."));
   return frame({
     title: `Hủy lớp ${shortCid(cls.class_id)}?`,
+    sending,
     danger: true,
     body: `${classSummary(m, cls)}
       <ul class="consequence-list">
@@ -259,15 +273,14 @@ function dropModal(m, md) {
         <li>Ghế vừa bỏ có thể bị người khác lấy ngay.</li>
         <li>${ref ? `Mục #${ref.item.position + 1} chuyển sang Tạm dừng; bot không tự đăng ký lại lớp này.` : "Lớp này không thuộc lịch chính."}</li>
       </ul>
-      ${md.error ? `<div class="precheck-box danger" role="alert">${h(md.error)}</div>` : ""}`,
+      ${md.error ? `<div class="precheck-box danger" role="alert">${h(md.error)}</div>` : ""}
+      ${reason ? `<div class="precheck-box warn" role="status">${h(reason)}</div>` : ""}`,
     foot: `<button type="button" class="btn" data-act="close-modal" data-autofocus>Giữ lại</button>
-      <button type="button" class="btn danger" data-act="drop-send"${sending ? " disabled" : ""}>${sending ? "Đang hủy…" : `Hủy lớp ${h(shortCid(cls.class_id))}`}</button>`,
+      <button type="button" class="btn danger" data-act="drop-send"${sending || reason ? " disabled" : ""}>${sending ? "Đang hủy…" : `Hủy lớp ${h(shortCid(cls.class_id))}`}</button>`,
   });
 }
 
 function swapModal(m, md) {
-  const from = m.classById.get(md.fromId);
-  if (!from) return "";
   if (md.phase === "done") {
     return frame({
       title: "Kết quả đổi lớp",
@@ -275,47 +288,57 @@ function swapModal(m, md) {
       foot: `<button type="button" class="btn" data-act="tab" data-tab="log">Xem nhật ký</button><button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>`,
     });
   }
-  const others = m.store.classes.filter((c) => c.class_id !== from.class_id && !m.regSet.has(c.class_id));
+  const from = m.classById.get(md.fromId) || md.from;
+  const candidates = new Map();
+  for (const c of [...m.store.classes, ...md.extraClasses]) {
+    if (!candidates.has(c.class_id)) candidates.set(c.class_id, c);
+  }
+  const others = [...candidates.values()].filter((c) => c.class_id !== from.class_id && !m.regSet.has(c.class_id));
   const same = others.filter((c) => c.course_id === from.course_id);
   const cross = others.filter((c) => c.course_id !== from.course_id);
-  const to = md.toId ? m.classById.get(md.toId) : null;
+  const to = swapTarget(m, md);
   const isCross = to && to.course_id !== from.course_id;
-  const opt = (c) => {
-    const sm = seatMeta(c);
-    return `<option value="${h(c.class_id)}"${md.toId === c.class_id ? " selected" : ""}>${h(c.class_id)} · ${h(c.course_name)} · ${h(sm.long)}</option>`;
-  };
+  const needsWarning = swapNeedsWarning(m, from, to);
+  const sending = md.phase === "sending";
+  const reason = to && !sending && (swapBlock(m, from, to)
+    || (!m.regSet.has(from.class_id) && "Lớp nguồn không còn trong danh sách đã đăng ký."));
+  const opt = (c) => `<option value="${h(c.class_id)}"${md.toId === c.class_id ? " selected" : ""}>${h(c.class_id)} · ${h(c.course_name ?? "")}</option>`;
   let detail = "";
   if (to) {
-    const conf = classConflicts(m, to, { itemId: md.itemId || undefined }).filter((c) => !(c.kind === "same_course" && to.course_id === from.course_id));
+    const conf = classConflicts(m, to, { itemId: md.itemId || undefined, excludeClassId: from.class_id }).filter((c) => !(c.kind === "same_course" && to.course_id === from.course_id));
     detail = `${classSummary(m, to)}
       ${conf.length ? `<div class="cell-notes">${conf.map((c) => `<span class="opt-note ${c.tone}">${h(c.label)}</span>`).join("")}</div>` : ""}
       ${isCross
         ? `<div class="precheck-box danger strong" role="alert">
             <strong>Khác môn: hủy ${h(shortCid(from.class_id))} trước, rồi mới đăng ký ${h(shortCid(to.class_id))}</strong>
             <span>Hai lệnh không nguyên tử. Nếu lớp mới bị từ chối và đăng ký lại lớp cũ cũng thất bại, bạn <strong>mất cả hai lớp</strong>. Ghế vừa bỏ có thể bị lấy ngay.</span>
-            <label class="ack"><input type="checkbox" id="swap-ack" data-change="swap-ack"${md.ack ? " checked" : ""}> Tôi hiểu có thể mất cả hai lớp</label>
+            <label class="ack"><input type="checkbox" id="swap-ack" data-change="swap-ack"${md.ack ? " checked" : ""}${sending ? " disabled" : ""}> Tôi hiểu có thể mất cả hai lớp</label>
           </div>`
-        : `<div class="precheck-box" role="note"><strong>Cùng môn: một lệnh chuyển lớp của portal</strong><span>Chưa biết lệnh chuyển lớp có nguyên tử không (H5). Bot đối soát bằng readback sau khi gửi.</span></div>`}`;
+        : `<div class="precheck-box" role="note"><strong>Cùng môn: một lệnh chuyển lớp của portal</strong><span>Bot đọc lại danh sách đã đăng ký sau khi gửi để xác nhận lớp đã đổi.</span>
+            ${needsWarning ? `<label class="ack"><input type="checkbox" id="swap-ack" data-change="swap-ack"${md.ack ? " checked" : ""}${sending ? " disabled" : ""}> Tôi đã kiểm tra cảnh báo lịch học</label>` : ""}</div>`}`;
   }
-  const sending = md.phase === "sending";
   const go = !to
     ? `<button type="button" class="btn" disabled>Chọn lớp đích</button>`
     : isCross
-      ? `<button type="button" class="btn danger" data-act="swap-send"${!md.ack || sending ? " disabled" : ""}>${sending ? "Đang chạy…" : `Hủy ${h(shortCid(from.class_id))} và đăng ký ${h(shortCid(to.class_id))}`}</button>`
-      : `<button type="button" class="btn primary" data-act="swap-send"${sending ? " disabled" : ""}>${sending ? "Đang chuyển…" : "Chuyển lớp"}</button>`;
+      ? `<button type="button" class="btn danger" data-act="swap-send"${!md.ack || sending || reason ? " disabled" : ""}>${sending ? "Đang chạy…" : `Hủy ${h(shortCid(from.class_id))} và đăng ký ${h(shortCid(to.class_id))}`}</button>`
+      : `<button type="button" class="btn primary" data-act="swap-send"${sending || reason || (needsWarning && !md.ack) ? " disabled" : ""}>${sending ? "Đang chuyển…" : "Chuyển lớp"}</button>`;
   return frame({
     title: `Đổi lớp ${shortCid(from.class_id)}`,
+    sending,
     danger: !!isCross,
     wide: true,
-    body: `<div class="field-col"><span class="field-label">Đang giữ</span>${classSummary(m, from)}</div>
+    body: `<div class="field-col" data-modal-part="swap-source"><span class="field-label">Đang giữ</span>${classSummary(m, from)}</div>
       <div class="field-col"><label class="field-label" for="swap-to">Đổi sang</label>
-        <select id="swap-to" class="input" data-change="swap-to">
+        <select id="swap-to" class="input" data-change="swap-to"${sending ? " disabled" : ""}>
           <option value="">Chọn lớp đích…</option>
           ${same.length ? `<optgroup label="Cùng môn: chuyển lớp (1 lệnh)">${same.map(opt).join("")}</optgroup>` : ""}
           ${cross.length ? `<optgroup label="Khác môn: hủy rồi đăng ký (có thể mất cả 2)">${cross.map(opt).join("")}</optgroup>` : ""}
-        </select></div>
-      ${detail}
-      ${md.error ? `<div class="precheck-box danger" role="alert">${h(md.error)}</div>` : ""}`,
+        </select>
+        <div data-modal-part="swap-load">${md.siblingsLoading ? `<span class="muted" role="status">Đang tải lớp cùng môn…</span>` : ""}
+        ${md.siblingsError ? `<span class="opt-note warn" role="status">${h(md.siblingsError)}</span>` : ""}</div></div>
+      <div class="swap-detail" data-modal-part="swap-detail">${detail}
+      ${reason ? `<div class="precheck-box warn" role="status">${h(reason)}</div>` : ""}
+      ${md.error ? `<div class="precheck-box danger" role="alert">${h(md.error)}</div>` : ""}</div>`,
     foot: `<button type="button" class="btn" data-act="close-modal" data-autofocus>Giữ nguyên</button>${go}`,
   });
 }
@@ -361,16 +384,21 @@ function gateModal(m) {
     title: "Cổng đăng ký",
     body: `<p>${h(g.reason || "")}</p>
       ${dl([
-        ["Trạng thái", `<span class="mono">${h(g.status)}</span>`],
-        ["Đợt (IdDot)", h(g.turn_id ?? "không có")],
+        ["Trạng thái", h(gateMeta(g).text)],
+        ["Đợt", h(g.turn_id ?? "không có")],
         ["Học kỳ của quota", h(g.term_id ? `${g.term_id} · ${g.year_study}` : "không có")],
         ["Học kỳ của kế hoạch", h(semesterLabel(m.s.semester))],
-        ["RegistAble / IsInsert", `${flag(g.regist_able)} / ${flag(g.is_insert)}`],
-        ["IsDelete / IsTranfer", `${flag(g.is_delete)} / ${flag(g.is_transfer)}`],
         ["Mở / đóng (theo quota)", h(`${fmtDateTime(g.begin_date)} → ${fmtDateTime(g.end_date)}`)],
-        ["Đọc quota lần cuối", h(g.last_checked_at ? `${fmtClock(g.last_checked_at)} (${fmtAge(serverNow() - g.last_checked_at)} trước)` : "chưa đọc")],
+        ["Đọc quota lần cuối", ageSpan(null, 10, { quota: true })],
         ...(p.active ? [["Thăm dò mở giả", h(`lần ${p.attempts}/${p.max_attempts}, mục đầu danh sách. Portal: “${p.last_message}”`)]] : []),
       ])}
+      <details class="tech-details" data-open-key="gate"><summary>Chi tiết kỹ thuật</summary>${dl([
+        ["status", `<span class="mono">${h(g.status)}</span>`],
+        ["IdDot", h(g.turn_id ?? "không có")],
+        ["RegistAble / IsInsert", `${flag(g.regist_able)} / ${flag(g.is_insert)}`],
+        ["IsDelete / IsTranfer", `${flag(g.is_delete)} / ${flag(g.is_transfer)}`],
+        ["isChanDSSVDK", flag(g.is_chan_dssvdk)],
+      ])}</details>
       <p class="muted">Lệnh ghi chỉ được gửi khi dữ liệu cổng hợp lệ, không cũ quá 10 giây, đúng học kỳ của kế hoạch và không có cờ quyền nào bị tắt.</p>`,
     foot: `<button type="button" class="btn ghost" data-act="info-bot">Chi tiết bot & kết nối</button><span class="sum-spacer"></span>${g.status === "turn_changed" ? `<button type="button" class="btn danger" data-act="gate-ack">Xác nhận đợt ${h(g.turn_id)}</button>` : ""}<button type="button" class="btn primary" data-act="close-modal" data-autofocus>Đóng</button>`,
   });
@@ -433,11 +461,11 @@ function creditScheduleModal(m, md) {
       <div class="field-row two">
         <div class="field-col">
           <label class="field-label" for="cs-r1">Bắt đầu đăng ký (18 TC)</label>
-          <input id="cs-r1" class="input" type="datetime-local" value="${h(md.round1At || "")}" data-input="cs-r1" data-change="cs-r1" data-autofocus>
+          <input id="cs-r1" class="input" type="datetime-local" value="${h(md.round1At || "")}" data-draft data-input="cs-r1" data-change="cs-r1" data-autofocus>
         </div>
         <div class="field-col">
           <label class="field-label" for="cs-r2">Mở mức 25 tín chỉ</label>
-          <input id="cs-r2" class="input" type="datetime-local" value="${h(md.round2At || "")}" data-input="cs-r2" data-change="cs-r2">
+          <input id="cs-r2" class="input" type="datetime-local" value="${h(md.round2At || "")}" data-draft data-input="cs-r2" data-change="cs-r2">
         </div>
       </div>
       <div id="cs-preview" class="precheck-box ${v.ok ? "ok" : v.empty ? "neutral" : "danger"}" role="status">
@@ -493,6 +521,7 @@ export function renderToasts(ui) {
   return ui.toasts
     .map((t) => `<div class="toast ${t.tone}" role="${t.tone === "danger" ? "alert" : "status"}">
       <span class="toast-text">${h(t.text)}</span>
+      ${t.action ? `<button type="button" class="btn xs toast-action" data-act="toast-action" data-id="${t.id}">${h(t.action.label)}</button>` : ""}
       <button type="button" class="toast-x" data-act="dismiss-toast" data-id="${t.id}" aria-label="Đóng thông báo">×</button>
     </div>`)
     .join("");

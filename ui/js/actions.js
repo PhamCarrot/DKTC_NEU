@@ -5,12 +5,14 @@
  */
 
 import {
+  ROW_LIMIT,
   THEME_KEY,
   requestRender,
   store,
   toast,
 } from "./store.js";
-import { buildModel, shortCid, validateCreditSchedule } from "./model.js";
+import { announce, requestBrowserPermission, unlockAudio } from "./notifications.js";
+import { buildModel, dropBlock, registerBlock, shortCid, swapBlock, swapNeedsWarning, swapTarget, validateCreditSchedule } from "./model.js";
 
 export function createActions({ api, resync, invalidate }) {
   const ui = store.ui;
@@ -39,17 +41,23 @@ export function createActions({ api, resync, invalidate }) {
   }
 
   const model = () => buildModel(store);
+  let typingTimer = null;
+  const renderSoon = () => {
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(requestRender, 120);
+  };
   const itemById = (id) => (store.server?.plan || []).find((i) => i.id === id) || null;
   const classById = (cid) => model().classById.get(cid) || null;
+  let logRequest = 0;
 
   function firstSlot(item) {
     const cls = item && classById(item.options[0]?.class_id);
-    const slot = cls?.parse_ok ? cls.slots?.[0] : null;
-    return slot ? { day: slot.day, period: Math.min(...slot.periods) } : null;
+    const slot = cls?.parse_ok ? cls.slots?.find((s) => s.periods?.some((p) => p >= 1 && p <= 9)) : null;
+    return slot ? { day: slot.day, period: Math.min(...slot.periods.filter((p) => p >= 1 && p <= 9)) } : null;
   }
 
   function openPicker(p) {
-    ui.picker = { query: "", onlySeats: false, hideConflicts: false, forItemId: null, ...p, _focused: false };
+    ui.picker = { query: "", onlySeats: false, hideConflicts: false, forItemId: null, ...p, limit: ROW_LIMIT, _focused: false };
     ui.previewClassId = null;
     ui.tab = "plan";
     requestRender();
@@ -76,14 +84,28 @@ export function createActions({ api, resync, invalidate }) {
     reorderItems(ids);
   }
 
-  function setOptions(item, classIds, message) {
+  function setOptions(item, classIds, message, action = null) {
     const byId = new Map(item.options.map((o) => [o.class_id, o]));
     const ref = (cid) => ({ class_id: cid, regist_type: byId.get(cid)?.regist_type || classById(cid)?.regist_type });
     const [primary, ...backups] = classIds;
     return run(async () => {
       await api.patchPlanItem(item.id, { primary: ref(primary), backups: backups.map(ref) });
-      if (message) toast("ok", message);
+      if (message) toast("ok", message, action ? 8000 : undefined, action);
     });
+  }
+
+  function undoRemoval(itemId, previous, removed, heldBefore) {
+    const item = itemById(itemId);
+    const reason = !item ? "mục đã bị gỡ khỏi lịch"
+      : item.state === "unconfirmed" ? "mục đang khóa chờ đối soát"
+        : (item.held_class_id || null) !== heldBefore ? "lớp đang giữ của mục đã đổi"
+          : ![previous.filter((cid) => cid !== removed).join("|"), previous.join("|")].includes(item.options.map((o) => o.class_id).join("|")) ? "thứ tự lớp của mục đã đổi"
+            : null;
+    if (reason) {
+      toast("warn", `Không hoàn tác được: ${reason}. Thêm lại ${shortCid(removed)} bằng “+ Dự phòng” nếu cần.`);
+      return;
+    }
+    setOptions(item, previous, `Đã khôi phục dự phòng ${shortCid(removed)} cho mục #${item.position + 1}.`);
   }
 
   function addBackup(itemId, classId) {
@@ -93,9 +115,10 @@ export function createActions({ api, resync, invalidate }) {
   }
 
   async function openRegister(classId, itemId) {
-    const cls = classById(classId);
-    if (!cls) return;
-    const md = { kind: "register", classId, itemId: itemId || null, phase: "checking" };
+    const m = model();
+    const cls = m.classById.get(classId);
+    if (!cls || m.regSet.has(classId) || registerBlock(m, cls)) return;
+    const md = { kind: "register", classId, cls, itemId: itemId || null, phase: "checking" };
     ui.modal = md;
     requestRender();
     try {
@@ -103,6 +126,7 @@ export function createActions({ api, resync, invalidate }) {
       md.phase = "ready";
     } catch (err) {
       md.phase = "error";
+      md.errorStage = "precheck";
       md.error = err.message;
     }
     requestRender();
@@ -110,12 +134,14 @@ export function createActions({ api, resync, invalidate }) {
 
   async function sendRegister() {
     const md = ui.modal;
-    if (!md || md.kind !== "register" || md.phase === "sending") return;
-    const cls = classById(md.classId);
+    if (!md || md.kind !== "register" || md.phase !== "ready" || (md.pre?.local_check?.credit_exceeded || md.pre?.local_check?.credit_unknown)) return;
+    const m = model();
+    const cls = m.classById.get(md.classId);
+    if (!cls || m.regSet.has(md.classId) || registerBlock(m, cls)) return;
     md.phase = "sending";
     requestRender();
     try {
-      // D2: the server reuses the precheck this dialog just showed; sending after warnings is an explicit acknowledgement.
+      // Reuse the displayed precheck and pass through the user's acknowledgement of warnings.
       const res = await api.register({
         class_id: md.classId,
         regist_type: cls?.regist_type,
@@ -127,6 +153,7 @@ export function createActions({ api, resync, invalidate }) {
       md.phase = "done";
     } catch (err) {
       md.phase = "error";
+      md.errorStage = "write";
       md.error = err.message;
     }
     requestRender();
@@ -134,26 +161,30 @@ export function createActions({ api, resync, invalidate }) {
 
   function openDrop(classId, itemId) {
     const m = model();
+    const cls = m.classById.get(classId);
     if (m.write.drop.locked) {
       ui.modal = { kind: "locks" };
-    } else {
-      ui.modal = { kind: "drop", classId, itemId: itemId || null, phase: "confirm" };
-    }
+    } else if (cls && m.regSet.has(classId) && !dropBlock(m, cls)) {
+      ui.modal = { kind: "drop", classId, cls, itemId: itemId || null, phase: "confirm" };
+    } else return;
     requestRender();
   }
 
   async function sendDrop() {
     const md = ui.modal;
-    if (!md || md.kind !== "drop" || md.phase === "sending") return;
+    if (!md || md.kind !== "drop" || md.phase !== "confirm") return;
+    const m = model();
+    const cls = m.classById.get(md.classId);
+    if (!cls || !m.regSet.has(md.classId) || dropBlock(m, cls)) return;
     md.phase = "sending";
     md.error = null;
     requestRender();
     try {
-      const res = await api.drop({ class_id: md.classId, regist_type: classById(md.classId)?.regist_type });
+      const res = await api.drop({ class_id: md.classId, regist_type: cls.regist_type });
       md.attempt = res.attempt;
       md.phase = "done";
     } catch (err) {
-      if (err.code === "capability_locked") ui.modal = { kind: "locks" };
+      if (err.code === "capability_locked" && ui.modal === md && !model().readOnly) ui.modal = { kind: "locks" };
       else {
         md.phase = "confirm";
         md.error = err.message;
@@ -162,26 +193,46 @@ export function createActions({ api, resync, invalidate }) {
     requestRender();
   }
 
-  function openSwap(classId, itemId) {
+  async function openSwap(classId, itemId) {
     const m = model();
     if (m.write.drop.locked && m.write.transfer.locked) {
       ui.modal = { kind: "locks" };
       requestRender();
       return;
     }
+    const from = m.classById.get(classId);
+    if (!from || !m.regSet.has(classId) || swapBlock(m, from)) return;
     const item = itemId ? itemById(itemId) : m.itemOf(classId)?.item;
     const primary = item?.options[0]?.class_id;
     const toId = item && primary && primary !== classId && !m.regSet.has(primary) ? primary : null;
-    ui.modal = { kind: "swap", fromId: classId, itemId: item?.id || null, toId, ack: false, phase: "choose" };
+    const siblingsLoading = from.regist_type == null || !m.store.classes.some(
+      (c) => c.course_id === from.course_id && !m.regSet.has(c.class_id),
+    );
+    const md = { kind: "swap", fromId: classId, from, itemId: item?.id || null, toId, ack: false,
+      phase: "choose", extraClasses: [], siblingsLoading, siblingsError: null };
+    ui.modal = md;
+    requestRender();
+    if (!siblingsLoading) return;
+    try {
+      const res = await api.getCourseClasses(from.course_id);
+      if (ui.modal !== md) return;
+      md.extraClasses = res.classes || [];
+    } catch (err) {
+      if (ui.modal !== md) return;
+      md.siblingsError = err.message || "Không tải được lớp cùng môn.";
+    }
+    md.siblingsLoading = false;
     requestRender();
   }
 
   async function sendSwap() {
     const md = ui.modal;
-    if (!md || md.kind !== "swap" || md.phase === "sending" || !md.toId) return;
-    const from = classById(md.fromId);
-    const to = classById(md.toId);
-    if (from.course_id !== to.course_id && !md.ack) return;
+    if (!md || md.kind !== "swap" || md.phase !== "choose" || !md.toId) return;
+    const m = model();
+    const from = m.classById.get(md.fromId);
+    const to = swapTarget(m, md);
+    if (!from || !m.regSet.has(md.fromId) || !to || swapBlock(m, from, to)) return;
+    if ((from.course_id !== to.course_id || swapNeedsWarning(m, from, to)) && !md.ack) return;
     md.phase = "sending";
     md.error = null;
     requestRender();
@@ -192,11 +243,12 @@ export function createActions({ api, resync, invalidate }) {
         to_class_id: md.toId,
         to_regist_type: to.regist_type,
         confirm_cross_course_risk: !!md.ack,
+        acknowledge_warnings: !!md.ack,
       });
       md.attempts = res.attempts;
       md.phase = "done";
     } catch (err) {
-      if (err.code === "capability_locked") ui.modal = { kind: "locks" };
+      if (err.code === "capability_locked" && ui.modal === md && !model().readOnly) ui.modal = { kind: "locks" };
       else {
         md.phase = "choose";
         md.error = err.message;
@@ -240,12 +292,29 @@ export function createActions({ api, resync, invalidate }) {
 
   const ACTIONS = {
     noop() {},
+    "retry-state"() { store.bootError = null; requestRender(); resync(); },
     tab(el) {
       ui.tab = el.dataset.tab;
+      if (globalThis.location && location.hash !== `#${ui.tab}`) history.pushState(null, "", `#${ui.tab}`);
       ui.modal = null;
       ui.picker = ui.tab === "plan" ? ui.picker : null;
       if (!ui.picker) ui.previewClassId = null;
-      if (ui.tab === "log") api.getAttempts().then((r) => { store.attempts = r.attempts; requestRender(); });
+      const revision = ++logRequest;
+      const snapshot = store.server;
+      if (ui.tab === "log") {
+        const before = store.attempts;
+        api.getAttempts().then((r) => {
+          if (revision !== logRequest || snapshot !== store.server) return;
+          const incoming = new Map(r.attempts.map((a) => [a.attempt_id, a]));
+          for (const attempt of store.attempts) {
+            if (!before.includes(attempt)) incoming.set(attempt.attempt_id, attempt);
+          }
+          store.attempts = [...incoming.values()];
+          requestRender();
+        }).catch((err) => {
+          if (revision === logRequest && snapshot === store.server) toast("danger", err.message);
+        });
+      }
       requestRender();
     },
     "set-theme"(el) {
@@ -261,6 +330,7 @@ export function createActions({ api, resync, invalidate }) {
       requestRender();
     },
     "toggle-auto"() {
+      if (store.server.capabilities?.read_only) return;
       if (store.server.settings?.auto_register_enabled) {
         run(async () => {
           await api.patchSettings({ auto_register_enabled: false });
@@ -272,6 +342,7 @@ export function createActions({ api, resync, invalidate }) {
       }
     },
     "auto-on-confirm"() {
+      if (store.server.capabilities?.read_only) return;
       ui.modal = null;
       run(async () => {
         await api.patchSettings({ auto_register_enabled: true });
@@ -352,6 +423,8 @@ export function createActions({ api, resync, invalidate }) {
     relogin() {
       run(async () => {
         await api.logout();
+        ui.picker = null;
+        ui.previewClassId = null;
         await resync();
       });
     },
@@ -368,6 +441,12 @@ export function createActions({ api, resync, invalidate }) {
         await api.resolveUnconfirmed(el.dataset.item, "paused");
         if (item) toast("ok", `Đã mở khóa mục #${item.position + 1} sang Tạm dừng.`);
       });
+    },
+    "resolve-attempt"(el) {
+      run(async () => {
+        await api.resolveUnconfirmedAttempt(el.dataset.id, el.dataset.resolution);
+        toast("ok", "Đã lưu xác nhận và mở khóa lệnh.");
+      }, `resolve-attempt-${el.dataset.id}`);
     },
     "show-item"(el) {
       ui.modal = null;
@@ -387,7 +466,8 @@ export function createActions({ api, resync, invalidate }) {
       openPicker({ mode: "course", forItemId: item.id, ...(firstSlot(item) || {}) });
     },
     "open-slot"(el) {
-      openPicker({ mode: "slot", day: Number(el.dataset.day), period: Number(el.dataset.period), forItemId: ui.picker?.forItemId || null });
+      openPicker({ mode: "slot", day: Number(el.dataset.day), period: Number(el.dataset.period),
+                   periodEnd: Number(el.dataset.periodEnd || el.dataset.period), forItemId: ui.picker?.forItemId || null });
     },
     "open-picker-all"() { openPicker({ mode: "all" }); },
     "open-unparsed"() { openPicker({ mode: "unparsed" }); },
@@ -399,6 +479,7 @@ export function createActions({ api, resync, invalidate }) {
       const mode = el.dataset.mode;
       if (mode === "slot" && !ui.picker.day) Object.assign(ui.picker, firstSlot(itemById(ui.picker.forItemId)) || {});
       ui.picker.mode = mode;
+      ui.picker.limit = ROW_LIMIT;
       ui.previewClassId = null;
       requestRender();
     },
@@ -444,7 +525,10 @@ export function createActions({ api, resync, invalidate }) {
       const i = Number(el.dataset.idx);
       if (!item || i < 1) return;
       const removed = item.options[i].class_id;
-      setOptions(item, item.options.filter((_, k) => k !== i).map((o) => o.class_id), `Đã gỡ dự phòng ${shortCid(removed)}.`);
+      const previous = item.options.map((o) => o.class_id);
+      const heldBefore = item.held_class_id || null;
+      setOptions(item, previous.filter((_, k) => k !== i), `Đã gỡ dự phòng ${shortCid(removed)}.`,
+        { label: "Hoàn tác", run: () => undoRemoval(item.id, previous, removed, heldBefore) });
     },
     "set-mode"(el) {
       const mode = el.dataset.mode;
@@ -482,7 +566,8 @@ export function createActions({ api, resync, invalidate }) {
         toast("ok", `Đã thêm mục #${item.position + 1}: ${cls?.course_name || cid}. Chưa gửi gì tới portal.`);
         ui.selectedItemId = item.id;
         ui.scrollToItem = item.id;
-        if (ui.picker) ui.picker.forItemId = item.id;
+        ui.picker = null;
+        ui.previewClassId = null;
         requestRender();
       });
     },
@@ -507,7 +592,9 @@ export function createActions({ api, resync, invalidate }) {
         toast("ok", "Đã kéo lại danh mục. Loại đọc lỗi vẫn được đánh dấu riêng.");
       }, "refresh");
     },
-    "cat-type"(el) { ui.catalog.type = el.dataset.type; requestRender(); },
+    "cat-type"(el) { ui.catalog.type = el.dataset.type; ui.catalog.limit = ROW_LIMIT; requestRender(); },
+    "cat-more"() { ui.catalog.limit += ROW_LIMIT; requestRender(); },
+    "picker-more"() { if (ui.picker) { ui.picker.limit += ROW_LIMIT; requestRender(); } },
     "log-outcome"(el) { ui.log.outcome = el.dataset.outcome; requestRender(); },
     "jump-state"(el) {
       const item = (store.server.plan || []).find((i) => i.state === el.dataset.state);
@@ -518,6 +605,8 @@ export function createActions({ api, resync, invalidate }) {
       ui.modal = null;
       run(async () => {
         await api.logout();
+        ui.picker = null;
+        ui.previewClassId = null;
         ui.login = { ...ui.login, step: "credentials", error: null, busy: false };
         await resync();
       });
@@ -531,18 +620,23 @@ export function createActions({ api, resync, invalidate }) {
     },
     "notify-test"() {
       run(async () => {
+        await unlockAudio();
+        const local = announce("DKTC_NEU: Tin thử", "Thông báo từ ứng dụng đăng ký tín chỉ.");
         const res = await api.testNotify();
-        ui.notifyResults = res.results;
+        ui.notifyResults = [
+          { channel: "Trình duyệt", ok: local.browser, detail: local.browser ? "Đã hiển thị" : "Đang tắt hoặc chưa được cấp quyền" },
+          { channel: "Âm thanh", ok: local.sound, detail: local.sound ? "Đã phát" : "Đang tắt hoặc trình duyệt chưa cho phát" },
+          ...res.results.filter((r) => r.channel !== "Trình duyệt + Âm thanh"),
+        ];
         requestRender();
       }, "notify");
     },
     "notify-permission"() {
-      if (typeof Notification === "undefined") return;
-      Notification.requestPermission().then(() => invalidate());
+      requestBrowserPermission().then(() => invalidate());
     },
     "save-secret"(el) {
       const key = el.dataset.key;
-      const input = $(key);
+      const input = $(key === "telegram_chat_id" ? "set-chat" : key);
       const value = input?.value.trim();
       if (!value) {
         toast("warn", "Ô đang trống, chưa lưu gì.");
@@ -550,19 +644,29 @@ export function createActions({ api, resync, invalidate }) {
       }
       run(async () => {
         await api.patchSettings({ [key]: value });
-        if (input) input.value = "";
-        toast("ok", "Đã lưu vào Windows Credential Manager. Giá trị không được hiển thị lại.");
+        if (input?.value.trim() === value) input.value = "";
+        toast("ok", key === "telegram_chat_id" ? "Đã lưu chat ID." : "Đã lưu bí mật. Giá trị không được hiển thị lại.");
       });
     },
     "clear-secret"(el) {
       run(async () => {
         await api.patchSettings({ [el.dataset.key]: null });
-        toast("ok", "Đã xóa bí mật đã lưu.");
+        toast("ok", el.dataset.key === "telegram_chat_id" ? "Đã xóa chat ID." : "Đã xóa bí mật đã lưu.");
       });
     },
     "dismiss-toast"(el) {
       ui.toasts = ui.toasts.filter((t) => String(t.id) !== el.dataset.id);
       requestRender();
+    },
+    "toggle-alerts"() {
+      ui.alertsExpanded = !ui.alertsExpanded;
+      requestRender();
+    },
+    "toast-action"(el) {
+      const t = ui.toasts.find((x) => String(x.id) === el.dataset.id);
+      ui.toasts = ui.toasts.filter((x) => x !== t);
+      requestRender();
+      t?.action?.run();
     },
     "close-modal"() { closeModal(); },
     "modal-backdrop"(el, e) { if (e.target === el) closeModal(); },
@@ -598,21 +702,25 @@ export function createActions({ api, resync, invalidate }) {
       el.value = "";
       if (itemId) addBackup(itemId, el.dataset.class);
     },
-    "cat-day"(el) { ui.catalog.day = el.value; requestRender(); },
-    "cat-seats"(el) { ui.catalog.onlySeats = el.checked; requestRender(); },
-    "cat-noconf"(el) { ui.catalog.noConflict = el.checked; requestRender(); },
-    "picker-seats"(el) { if (ui.picker) { ui.picker.onlySeats = el.checked; ui.previewClassId = null; requestRender(); } },
-    "picker-noconf"(el) { if (ui.picker) { ui.picker.hideConflicts = el.checked; ui.previewClassId = null; requestRender(); } },
+    "cat-day"(el) { ui.catalog.day = el.value; ui.catalog.limit = ROW_LIMIT; requestRender(); },
+    "cat-seats"(el) { ui.catalog.onlySeats = el.checked; ui.catalog.limit = ROW_LIMIT; requestRender(); },
+    "cat-noconf"(el) { ui.catalog.noConflict = el.checked; ui.catalog.limit = ROW_LIMIT; requestRender(); },
+    "picker-seats"(el) { if (ui.picker) { ui.picker.onlySeats = el.checked; ui.picker.limit = ROW_LIMIT; ui.previewClassId = null; requestRender(); } },
+    "picker-noconf"(el) { if (ui.picker) { ui.picker.hideConflicts = el.checked; ui.picker.limit = ROW_LIMIT; ui.previewClassId = null; requestRender(); } },
     "cs-r1"(el) { updateCreditScheduleField("cs-r1", el.value); },
     "cs-r2"(el) { updateCreditScheduleField("cs-r2", el.value); },
     "log-action"(el) { ui.log.action = el.value; requestRender(); },
     "swap-to"(el) {
-      if (ui.modal?.kind !== "swap") return;
+      if (ui.modal?.kind !== "swap" || ui.modal.phase !== "choose") return;
       ui.modal.toId = el.value || null;
       ui.modal.ack = false;
       requestRender();
     },
-    "swap-ack"(el) { if (ui.modal?.kind === "swap") { ui.modal.ack = el.checked; requestRender(); } },
+    "swap-ack"(el) {
+      if (ui.modal?.kind !== "swap" || ui.modal.phase !== "choose") return;
+      ui.modal.ack = el.checked;
+      requestRender();
+    },
     "setting-num"(el) {
       const v = Number(el.value);
       const min = Number(el.min);
@@ -624,15 +732,9 @@ export function createActions({ api, resync, invalidate }) {
       }
       run(() => api.patchSettings({ [el.dataset.key]: v }));
     },
-    "setting-bool"(el) { run(() => api.patchSettings({ [el.dataset.key]: el.checked })); },
-    "setting-chat"(el) {
-      const v = el.value.trim();
-      if (!v) return;
-      run(async () => {
-        await api.patchSettings({ telegram_chat_id: v });
-        el.value = "";
-        toast("ok", "Đã lưu chat ID.");
-      });
+    "setting-bool"(el) {
+      if (el.dataset.key === "sound_enabled" && el.checked) void unlockAudio();
+      run(() => api.patchSettings({ [el.dataset.key]: el.checked }));
     },
     "set-program"(el) {
       run(async () => {
@@ -653,11 +755,13 @@ export function createActions({ api, resync, invalidate }) {
     const kind = el.dataset?.input;
     if (kind === "cat-query") {
       ui.catalog.query = el.value;
-      requestRender();
+      ui.catalog.limit = ROW_LIMIT;
+      renderSoon();
     } else if (kind === "picker-query" && ui.picker) {
       ui.picker.query = el.value;
+      ui.picker.limit = ROW_LIMIT;
       ui.previewClassId = null;
-      requestRender();
+      renderSoon();
     } else if (kind === "cs-r1" || kind === "cs-r2") {
       updateCreditScheduleField(kind, el.value);
     }
@@ -669,6 +773,7 @@ export function createActions({ api, resync, invalidate }) {
     e.preventDefault();
     const kind = form.dataset.submit;
     const L = ui.login;
+    if (L.busy || ui.busy.has("setup-program") || ui.busy.has("setup-semester")) return;
     const fd = new FormData(form);
     if (kind === "login") {
       const username = String(fd.get("username") || "").trim();
@@ -694,20 +799,24 @@ export function createActions({ api, resync, invalidate }) {
           invalidate();
         });
     } else if (kind === "choose-program") {
-      const id = String(fd.get("program") || "");
+      const id = String(fd.get("program") || "").trim();
+      if (!id || id === "null") return;
       L.program = id;
       run(async () => {
         await api.setProgram(id);
         await resync();
-      });
+      }, "setup-program");
     } else if (kind === "choose-semester") {
-      const year_study = String(fd.get("year"));
-      const term_id = String(fd.get("term"));
+      const year_study = String(fd.get("year") || "").trim();
+      const term_id = String(fd.get("term") || "").trim();
+      if (!year_study || year_study === "null" || !term_id || term_id === "null") return;
+      L.year = year_study;
+      L.term = term_id;
       run(async () => {
         await api.setSemester({ year_study, term_id });
         await resync();
         toast("ok", `Đang soạn lịch cho ${term_id} · ${year_study}. Bấm một ô trên lưới để bắt đầu.`);
-      });
+      }, "setup-semester");
     } else if (kind === "credit-schedule") {
       ACTIONS["credit-schedule-save"]();
     }

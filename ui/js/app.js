@@ -5,10 +5,11 @@
  */
 
 import { createApi } from "./api.js";
-import { requestRender, resumeRender, setRenderer, store, suspendRender, toast } from "./store.js";
-import { ageText, buildModel, creditScheduleMeta, shortCid } from "./model.js";
+import { DARK_QUERY, THEME_KEY, requestRender, resumeRender, setRenderer, store, suspendRender, tabFromHash, themeFor, toast } from "./store.js";
+import { ageText, buildModel, creditScheduleMeta, h, shortCid, swapTarget } from "./model.js";
 import { createActions } from "./actions.js";
 import { actionLabel } from "./schedule.js";
+import { announce, unlockAudio } from "./notifications.js";
 import { renderAlerts, renderLoginTopbar, renderSidebar } from "./render-header.js";
 import { renderTimetable } from "./render-timetable.js";
 import { renderPlan } from "./render-plan.js";
@@ -30,19 +31,22 @@ const $ = (id) => document.getElementById(id);
 
 const lastHtml = new WeakMap();
 let generation = 0;
+let restoringFocus = false;
 
-const KEY_ATTRS = ["act", "item", "class", "tab", "idx", "mode", "theme", "scenario", "day", "period", "state", "outcome", "type"];
+const KEY_ATTRS = ["act", "change", "key", "alert", "id", "item", "class", "tab", "idx", "mode", "theme",
+                   "scenario", "day", "period", "periodEnd", "state", "outcome", "type", "resolution"];
 
 function focusKey(el) {
   if (!el || el === document.body) return null;
-  if (el.id) return { id: el.id };
-  if (el.dataset?.act) return Object.fromEntries(KEY_ATTRS.map((k) => [k, el.dataset[k] ?? ""]));
+  if (el.id) return { domId: el.id };
+  if (el.dataset?.act || el.dataset?.change) return Object.fromEntries(KEY_ATTRS.map((k) => [k, el.dataset[k] ?? ""]));
   return null;
 }
 
 function findByKey(root, key) {
-  if (key.id) return document.getElementById(key.id);
-  for (const el of root.querySelectorAll(`[data-act="${CSS.escape(key.act)}"]`)) {
+  if (key.domId) return document.getElementById(key.domId);
+  const [attr, match] = key.act ? ["act", key.act] : ["change", key.change];
+  for (const el of root.querySelectorAll(`[data-${attr}="${CSS.escape(match)}"]`)) {
     if (KEY_ATTRS.every((k) => (el.dataset[k] ?? "") === key[k])) return el;
   }
   return null;
@@ -58,10 +62,18 @@ function patch(el, html) {
   let sel = null;
   if (inside && typeof active.selectionStart === "number") sel = [active.selectionStart, active.selectionEnd];
   const scrolls = [...el.querySelectorAll("[data-scroll-key]")].map((e) => [e.dataset.scrollKey, e.scrollTop, e.scrollLeft]);
+  const draft = new Map([...el.querySelectorAll("input[data-draft]")].map((input) => [input.id, input.value]));
+  const opened = new Set([...el.querySelectorAll("details[data-open-key][open]")].map((d) => d.dataset.openKey));
   el.innerHTML = html;
+  for (const d of el.querySelectorAll("details[data-open-key]")) {
+    if (opened.has(d.dataset.openKey)) d.open = true;
+  }
+  for (const input of el.querySelectorAll("input[data-draft]")) {
+    if (draft.has(input.id)) input.value = draft.get(input.id);
+  }
   lastHtml.set(el, { gen: generation, html });
   for (const [k, top, left] of scrolls) {
-    const e = el.querySelector(`[data-scroll-key="${k}"]`);
+    const e = el.querySelector(`[data-scroll-key="${CSS.escape(k)}"]`);
     if (e) {
       e.scrollTop = top;
       e.scrollLeft = left;
@@ -70,7 +82,9 @@ function patch(el, html) {
   if (key) {
     const e = findByKey(el, key);
     if (e) {
+      restoringFocus = true;
       e.focus({ preventScroll: true });
+      restoringFocus = false;
       if (sel && typeof e.setSelectionRange === "function") {
         try {
           e.setSelectionRange(sel[0], sel[1]);
@@ -98,20 +112,43 @@ function ensureSkeleton(mode) {
   } else if (mode === "login") {
     appEl.innerHTML = `<header id="r-top" class="login-top"></header><main id="r-main" class="workspace login-main"></main>`;
   } else {
-    appEl.innerHTML = `<main class="workspace"><p class="boot">Đang tải trạng thái…</p></main>`;
+    appEl.innerHTML = `<main id="r-boot" class="workspace"></main>`;
   }
 }
 
-const PLAN_SKELETON = `<div class="planner-split"><section id="r-tt" class="timetable-pane" aria-label="Lịch tuần"></section><section id="r-plan" class="plan-pane" aria-label="Lịch chính"></section></div>`;
+const VIEW_TITLES = { plan: "Lịch và kế hoạch", catalog: "Danh mục và lớp đã đăng ký", log: "Nhật ký gửi", settings: "Cài đặt" };
+const viewTitle = (tab) => `<h1 class="sr-only">${VIEW_TITLES[tab]}</h1>`;
+const PLAN_SKELETON = `${viewTitle("plan")}<div class="planner-split"><section id="r-tt" class="timetable-pane" aria-label="Lịch tuần"></section><section id="r-plan" class="plan-pane" aria-label="Lịch chính"></section></div>`;
+
+let modalOpener = null;
+let drawerOpener = null;
+let hadModal = false;
+let hadDrawer = false;
 
 function render() {
   document.documentElement.dataset.theme = ui.theme;
   if (!store.server) {
     ensureSkeleton("boot");
+    patch($("r-boot"), store.bootError
+      ? `<p class="boot" role="alert">${h(store.bootError)} <button type="button" class="btn" data-act="retry-state">Thử lại</button></p>`
+      : `<p class="boot">Đang tải trạng thái…</p>`);
     return;
   }
   const m = buildModel(store);
+  const md = ui.modal;
+  if (md?.kind === "swap" && md.phase === "choose" && md.toId
+      && (md.toId === md.fromId || m.regSet.has(md.toId) || !swapTarget(m, md))) {
+    md.toId = null;
+    md.ack = false;
+  }
   const step = setupStep(store.server);
+  const modalOpen = !step && Boolean(ui.modal);
+  const drawerOpen = !step && ui.tab === "plan" && Boolean(ui.picker);
+  if (modalOpen && !hadModal) modalOpener = focusKey(document.activeElement);
+  if (drawerOpen && !hadDrawer) drawerOpener = focusKey(document.activeElement);
+  const restore = hadModal && !modalOpen ? modalOpener : hadDrawer && !drawerOpen ? drawerOpener : null;
+  hadModal = modalOpen;
+  hadDrawer = drawerOpen;
   if (step) {
     ensureSkeleton("login");
     patch($("r-top"), renderLoginTopbar(m));
@@ -124,19 +161,92 @@ function render() {
       mainEl.setAttribute("aria-labelledby", `tab-${ui.tab}`);
     }
     patch($("r-side"), renderSidebar(m));
-    patch($("r-alerts"), renderAlerts(m));
+    patchAlerts(renderAlerts(m));
     if (ui.tab === "plan") {
       patch($("r-main"), PLAN_SKELETON);
       patch($("r-tt"), renderTimetable(m));
       patch($("r-plan"), renderPlan(m));
     } else {
-      patch($("r-main"), ui.tab === "catalog" ? renderCatalog(m) : ui.tab === "log" ? renderLog(m) : renderSettings(m));
+      patch($("r-main"), viewTitle(ui.tab) + (ui.tab === "catalog" ? renderCatalog(m) : ui.tab === "log" ? renderLog(m) : renderSettings(m)));
     }
+    const hashTab = tabFromHash(location.hash);
+    if (hashTab !== ui.tab) history[hashTab ? "pushState" : "replaceState"](null, "", `#${ui.tab}`);
   }
   patch(drawerRoot, step || ui.tab !== "plan" ? "" : renderDrawer(m));
-  patch(modalRoot, step ? "" : renderModal(m));
+  patchModal(step ? null : ui.modal, step ? "" : renderModal(m));
+  appEl.inert = modalOpen;
+  drawerRoot.inert = modalOpen;
   patch(toastRoot, renderToasts(ui));
   afterRender();
+  if (restore && (!modalOpen || modalRoot.contains(document.activeElement))) {
+    const opener = findByKey(document, restore);
+    if (opener && !opener.disabled) opener.focus({ preventScroll: true });
+  }
+}
+
+function patchAlerts(html) {
+  const strip = $("r-alerts");
+  const hadFocus = strip.contains(document.activeElement);
+  if (!patch(strip, html)) return;
+  fitAlerts();
+  const active = document.activeElement;
+  if (hadFocus && (!strip.contains(active) || !active.getClientRects().length)) {
+    const buttons = [...strip.querySelectorAll("button:not(:disabled)")].filter((button) => button.getClientRects().length);
+    const next = buttons.find((button) => button.dataset.act === "toggle-alerts") ?? buttons[0] ?? $("tab-" + ui.tab);
+    next?.focus();
+  }
+}
+
+function fitAlerts() {
+  const el = $("r-alerts");
+  if (!el) return;
+  const top = el.scrollTop;
+  el.classList.remove("is-collapsed", "is-expanded");
+  if (el.querySelectorAll(".alert-row").length > 1 && el.scrollHeight > el.clientHeight + 1) {
+    el.classList.add(ui.alertsExpanded ? "is-expanded" : "is-collapsed");
+    el.scrollTop = ui.alertsExpanded ? top : 0;
+  }
+  markAlertsEnd(el);
+}
+
+function markAlertsEnd(el) {
+  el.classList.toggle("at-end", el.scrollTop + el.clientHeight >= el.scrollHeight - 2);
+}
+
+window.addEventListener("resize", fitAlerts);
+document.addEventListener("scroll", (e) => {
+  if (e.target?.id === "r-alerts") markAlertsEnd(e.target);
+}, true);
+document.addEventListener("toggle", (e) => {
+  if (e.target?.classList?.contains("legend-pop")) ui.legendOpen = e.target.open;
+}, true);
+
+let renderedModal = null;
+
+function patchModal(md, html) {
+  const select = modalRoot.querySelector("#swap-to");
+  if (md === renderedModal && md?.kind === "swap" && md.phase !== "done" && select) {
+    const next = document.createElement("template");
+    next.innerHTML = html;
+    const nextSelect = next.content.querySelector("#swap-to");
+    if (nextSelect) {
+      modalRoot.querySelector(".modal-box").className = next.content.querySelector(".modal-box").className;
+      const options = (el) => el.innerHTML.replace(/\sselected(?:="")?/g, "");
+      const optionsChanged = options(select) !== options(nextSelect);
+      if (optionsChanged) select.innerHTML = nextSelect.innerHTML;
+      if ((optionsChanged || document.activeElement !== select) && select.value !== nextSelect.value) {
+        select.value = nextSelect.value;
+      }
+      select.disabled = nextSelect.disabled;
+      for (const selector of [".modal-head", "[data-modal-part=swap-source]", "[data-modal-part=swap-load]",
+                             "[data-modal-part=swap-detail]", ".modal-foot"]) {
+        patch(modalRoot.querySelector(selector), next.content.querySelector(selector).innerHTML);
+      }
+      return;
+    }
+  }
+  renderedModal = md;
+  patch(modalRoot, html);
 }
 
 function afterRender() {
@@ -155,6 +265,8 @@ function afterRender() {
     ui.scrollToItem = null;
     row?.scrollIntoView({ block: "nearest" });
   }
+  placeTtPop();
+  markLinkedRow();
   if (ui.focusSelector) {
     const target = document.querySelector(ui.focusSelector);
     ui.focusSelector = null;
@@ -167,18 +279,36 @@ setRenderer(render);
 
 // --- Live ages (updated in place, never via a full render) -----------------------------
 
+let classIndex = { list: null, byId: new Map() };
+
+function classesById() {
+  if (classIndex.list !== store.classes) classIndex = { list: store.classes, byId: new Map(store.classes.map((c) => [c.class_id, c])) };
+  return classIndex.byId;
+}
+
 function tickAges(root = document) {
-  const tsByCid = new Map(store.classes.map((c) => [c.class_id, c.updated_at]));
+  const byId = classesById();
+  const extra = new Map();
+  const modal = ui.modal;
+  for (const cls of [modal?.cls, modal?.from, ...(modal?.extraClasses ?? [])]) {
+    if (cls && !byId.has(cls.class_id)) extra.set(cls.class_id, cls);
+  }
+  const tsOf = (cid) => (byId.get(cid) ?? extra.get(cid))?.updated_at;
   let latest = 0;
   for (const it of store.server?.plan || []) {
     for (const o of it.options) {
-      const c = store.classes.find((x) => x.class_id === o.class_id);
+      const c = byId.get(o.class_id);
       if (c?.updated_at && c.empty != null) latest = Math.max(latest, c.updated_at);
     }
   }
   for (const el of root.querySelectorAll(".age")) {
-    const ts = "cid" in el.dataset ? tsByCid.get(el.dataset.cid) : "latest" in el.dataset ? latest || null : parseFloat(el.dataset.ageTs);
-    const sa = parseFloat(el.dataset.staleAfter);
+    const health = store.server?.health;
+    const live = ["watching", "throttled"].includes(health?.status);
+    const interval = health?.actual_interval_s || health?.target_interval_s || 1;
+    const ts = "cid" in el.dataset ? tsOf(el.dataset.cid)
+      : "quota" in el.dataset ? health?.quota_checked_at ?? store.server?.gate?.last_checked_at
+      : "latest" in el.dataset ? latest || null : parseFloat(el.dataset.ageTs);
+    const sa = "watched" in el.dataset ? (live ? Math.max(2 * interval, 2) + 0.5 : 65) : parseFloat(el.dataset.staleBase);
     const a = ageText(Number.isFinite(ts) ? ts : null, Number.isFinite(sa) ? sa : null);
     const text = (el.dataset.prefix || "") + a.text;
     if (el.textContent !== text) el.textContent = text;
@@ -212,8 +342,25 @@ let resyncAgain = false;
 let heldEvents = null;
 
 function eventSeq(id) {
-  const n = Number(String(id || "").split(":")[1]);
-  return Number.isFinite(n) ? n : null;
+  const match = /^([^:]+):([0-9]+)$/.exec(String(id ?? ""));
+  if (!match) return null;
+  const seq = Number(match[2]);
+  return Number.isSafeInteger(seq) ? { epoch: match[1], seq } : null;
+}
+
+function replay(events, cursor, retry = true) {
+  const gap = events.findLastIndex((ev) => ev.type === "stream_gap");
+  const boundary = eventSeq(events[gap]?.id);
+  if (retry && boundary && (!cursor || boundary.epoch !== cursor.epoch || boundary.seq > cursor.seq)) {
+    heldEvents = events.slice(gap);
+    resyncAgain = true;
+    return;
+  }
+  for (const ev of events) {
+    if (ev.type === "stream_gap") continue;
+    const next = eventSeq(ev.id);
+    if (!cursor || !ev.id || (next?.epoch === cursor.epoch && next.seq > cursor.seq)) onEvent(ev);
+  }
 }
 
 function pruneUi() {
@@ -233,33 +380,42 @@ async function resync() {
     return resyncing;
   }
   resyncing = (async () => {
-    heldEvents = [];
+    heldEvents ??= [];
     try {
       const state = await api.getState();
-      const semesters = await api.getSemesters();
-      let classes = [];
-      let types = [];
-      let attempts = [];
-      if (state.session?.authenticated) {
-        const c = await api.getClasses();
-        classes = c.classes;
-        types = c.catalog_types;
-        attempts = (await api.getAttempts()).attempts;
-      }
+      const auth = state.session?.authenticated;
+      const sameContext = store.server?.semester?.semester_key === state.semester?.semester_key
+        && store.server?.session?.active_study_program_id === state.session?.active_study_program_id;
+      const [semesterResult, classesResult, attemptsResult] = await Promise.allSettled([
+        api.getSemesters(), auth ? api.getClasses() : null, auth ? api.getAttempts() : null,
+      ]);
+      store.bootError = null;
       store.server = state;
-      store.semesters = semesters;
-      store.classes = classes;
-      store.catalogTypes = types;
-      store.attempts = attempts;
+      if (auth && classesResult.status === "rejected") {
+        toast("warn", `Không tải được danh mục: ${classesResult.reason?.message || "Lỗi đọc dữ liệu"}`);
+      }
+      if (semesterResult.status === "fulfilled") store.semesters = semesterResult.value;
+      if (!auth || !sameContext || classesResult.status === "fulfilled") {
+        store.classes = classesResult.value?.classes ?? [];
+        store.catalogTypes = classesResult.value?.catalog_types ?? state.catalog_types ?? [];
+      }
+      if (!auth || !sameContext || attemptsResult.status === "fulfilled") {
+        store.attempts = attemptsResult.value?.attempts ?? state.recent_attempts ?? [];
+      }
       store.clockOffset = state.server_time - Date.now() / 1000;
       pruneUi();
       const held = heldEvents || [];
       heldEvents = null;
-      const base = eventSeq(state.last_event_id);
-      for (const ev of held) if (base == null || (eventSeq(ev.id) ?? 0) > base) onEvent(ev);
+      replay(held, eventSeq(state.last_event_id));
     } catch (err) {
+      const held = heldEvents || [];
       heldEvents = null;
-      toast("danger", `Không tải được trạng thái: ${err.message}`);
+      if (store.server) {
+        replay(held, eventSeq(store.server.last_event_id), false);
+        toast("danger", `Không tải được trạng thái: ${err.message}`);
+      } else {
+        store.bootError = err.message;
+      }
     }
     requestRender();
   })().finally(() => {
@@ -270,6 +426,22 @@ async function resync() {
     }
   });
   return resyncing;
+}
+
+let catalogRequest = 0;
+
+function refreshClasses() {
+  const request = ++catalogRequest;
+  const snapshot = store.server;
+  api.getClasses().then((result) => {
+    if (request !== catalogRequest || snapshot !== store.server) return;
+    store.classes = result.classes;
+    store.catalogTypes = result.catalog_types;
+    pruneUi();
+    requestRender();
+  }).catch((err) => {
+    if (request === catalogRequest && snapshot === store.server) toast("danger", err.message);
+  });
 }
 
 function upsertAttempt(a) {
@@ -284,32 +456,54 @@ function upsertAttempt(a) {
 }
 
 function announceAttempt(a) {
-  if (a.trigger === "manual" || a.outcome == null) return;
+  if (a.manually_resolved) return;
   const what = `${actionLabel(a.action)} ${shortCid(a.class_id)}`;
-  if (a.outcome === "verified") toast("ok", `${what}: verified, readback thấy lớp.`);
+  const status = { verified: "Đã xác nhận", rejected: "Portal từ chối", unconfirmed: "Chưa xác nhận" }[a.outcome];
+  if (status) announce(`${what}: ${status}`);
+  if (a.trigger === "manual" || a.outcome == null) return;
+  if (a.outcome === "verified") toast("ok", `${what}: đã xác nhận, danh sách lớp đã đăng ký có lớp này.`);
   else if (a.outcome === "rejected") toast("danger", `${what}: portal từ chối. ${a.reason || ""}`);
   else if (a.outcome === "unconfirmed") toast("warn", `${what}: chưa rõ kết quả, đang đối soát. Đừng đăng ký lại.`);
 }
 
 function onSeat(d) {
-  const c = store.classes.find((x) => x.class_id === d.class_id);
-  if (!c) return;
-  const changed = c.empty !== d.empty || c.current !== d.current || c.max !== d.max;
-  Object.assign(c, { empty: d.empty, current: d.current, max: d.max, updated_at: d.updated_at, age_seconds: 0, stale: false });
-  // Timestamps alone never re-render: the age ticker reads them from the store.
+  let changed = false;
+  let opened = false;
+  const modal = ui.modal;
+  const rows = new Set([...store.classes, modal?.cls, modal?.from, ...(modal?.extraClasses ?? [])]);
+  for (const c of rows) {
+    if (!c || c.class_id !== d.class_id || (c.updated_at && d.updated_at < c.updated_at)) continue;
+    changed ||= c.empty !== d.empty || c.current !== d.current || c.max !== d.max;
+    opened ||= c.empty === 0 && d.empty > 0;
+    Object.assign(c, { empty: d.empty, current: d.current, max: d.max, updated_at: d.updated_at, age_seconds: 0, stale: false });
+  }
+  if (opened && store.server?.plan?.some((item) => item.options.some((o) => o.class_id === d.class_id))) {
+    announce(`Có ghế: ${d.class_id}`, `Còn ${d.empty} chỗ.`);
+  }
   if (changed) requestRender();
 }
 
+let alertRevision = 0;
+
 function onAlert(d) {
-  const list = store.server.alerts || [];
+  const rev = ++alertRevision;
+  const snapshot = store.server;
+  const list = snapshot.alerts || [];
   if (d.op === "upsert" && d.alert) store.server.alerts = [d.alert, ...list.filter((a) => a.id !== d.alert.id)];
   else if (d.op === "delete") store.server.alerts = list.filter((a) => a.id !== d.id);
-  else api.getAlerts().then((r) => { store.server.alerts = r.alerts; requestRender(); });
+  else api.getAlerts().then((r) => {
+    if (snapshot !== store.server || rev !== alertRevision) return;
+    snapshot.alerts = r.alerts;
+    requestRender();
+  }).catch((err) => {
+    if (snapshot === store.server && rev === alertRevision) toast("danger", err.message);
+  });
 }
 
 function onEvent(ev) {
   if (ev.type === "_conn") {
     store.conn = ev.data.status;
+    if (store.conn === "connected" && !store.server && !resyncing) resync();
     requestRender();
     return;
   }
@@ -318,8 +512,15 @@ function onEvent(ev) {
     return;
   }
   if (ev.type === "stream_gap") {
-    toast("warn", "Đã nối lại với bot nhưng mất một đoạn sự kiện. Đã tải lại toàn bộ trạng thái.");
-    resync();
+    toast("warn", "Kết nối bị gián đoạn và mất một đoạn sự kiện. Đang tải lại toàn bộ trạng thái.");
+    if (heldEvents && ev.id) heldEvents.push(ev);
+    else resync();
+    return;
+  }
+  if (ev.type === "settings") {
+    if (heldEvents) heldEvents.push(ev);
+    if (store.server) store.server.settings = ev.data;
+    requestRender();
     return;
   }
   if (heldEvents && ev.id) {
@@ -328,6 +529,17 @@ function onEvent(ev) {
   }
   if (!store.server) return;
   const s = store.server;
+  const incoming = eventSeq(ev.id);
+  const current = eventSeq(s.last_event_id);
+  if (incoming && current) {
+    if (incoming.epoch !== current.epoch) {
+      resync();
+      if (heldEvents) heldEvents.push(ev);
+      return;
+    }
+    if (incoming.seq <= current.seq) return;
+  }
+  if (ev.id) s.last_event_id = ev.id;
   switch (ev.type) {
     case "seat":
       onSeat(ev.data);
@@ -336,15 +548,26 @@ function onEvent(ev) {
       for (const row of ev.data.classes) onSeat({ ...row, updated_at: ev.data.updated_at });
       return;
     case "attempt":
+      if (store.attempts.find((a) => a.attempt_id === ev.data.attempt_id)?.outcome !== ev.data.outcome) {
+        announceAttempt(ev.data);
+      }
       upsertAttempt(ev.data);
-      announceAttempt(ev.data);
       break;
     case "plan":
       if (ev.data.items) s.plan = ev.data.items;
       else if (ev.data.item) s.plan = s.plan.map((i) => (i.id === ev.data.item.id ? ev.data.item : i));
       pruneUi();
       break;
+    case "session":
+      s.session = ev.data;
+      resync();
+      break;
+    case "catalog":
+      s.catalog_types = ev.data.catalog_types;
+      refreshClasses();
+      break;
     case "gate":
+      if (ev.data.status === "open" && s.gate?.status !== "open") announce("Cổng đăng ký mở");
       s.gate = ev.data;
       break;
     case "health":
@@ -358,6 +581,8 @@ function onEvent(ev) {
       s.registered_sync = ev.data.registered_sync;
       break;
     case "alert":
+      if (ev.data.op === "upsert" && ["lost_seat", "auth_locked", "circuit_open"].includes(ev.data.alert?.kind)
+          && !s.alerts?.some((alert) => alert.id === ev.data.alert.id)) announce(ev.data.alert.title, ev.data.alert.message);
       onAlert(ev.data);
       break;
     default:
@@ -368,12 +593,37 @@ function onEvent(ev) {
 
 const { ACTIONS, closeModal, moveItem, reorderItems, selectItem } = createActions({ api, resync, invalidate });
 
+window.addEventListener("hashchange", () => {
+  const tab = tabFromHash(location.hash);
+  if (tab && tab !== ui.tab && store.server && !setupStep(store.server)) ACTIONS.tab({ dataset: { tab } });
+});
+
+window.matchMedia?.(DARK_QUERY).addEventListener?.("change", (e) => {
+  const next = themeFor(localStorage.getItem(THEME_KEY), e.matches);
+  if (next === ui.theme) return;
+  ui.theme = next;
+  requestRender();
+});
+
 // --- Hover / focus link between plan rows and grid ---------------------------------------
+
+function markLinkedRow() {
+  for (const r of document.querySelectorAll(".plan-row.is-linked")) {
+    if (r.dataset.item !== ui.hoverItemId) r.classList.remove("is-linked");
+  }
+  if (ui.hoverItemId) document.querySelector(`.plan-row[data-item="${CSS.escape(ui.hoverItemId)}"]`)?.classList.add("is-linked");
+}
 
 function setHover(id) {
   if (id === ui.hoverItemId) return;
   ui.hoverItemId = id;
-  requestRender();
+  markLinkedRow();
+  if (!store.server || setupStep(store.server) || ui.tab !== "plan") return;
+  const tt = $("r-tt");
+  if (!tt) return;
+  patch(tt, renderTimetable(buildModel(store)));
+  tickAges(tt);
+  placeTtPop();
 }
 
 function setPreview(classId) {
@@ -390,8 +640,42 @@ function setPreview(classId) {
   tickAges(tt);
 }
 
+function placeTtPop() {
+  const pop = document.getElementById("tt-pop");
+  if (!pop) return;
+  const block = document.querySelector(`.tt-block[data-pop="${CSS.escape(ui.ttPop || "")}"]`);
+  const grid = pop.parentElement;
+  const scroller = grid?.parentElement;
+  if (!block || !scroller) return;
+  const g = grid.getBoundingClientRect();
+  const b = block.getBoundingClientRect();
+  const s = scroller.getBoundingClientRect();
+  const w = pop.offsetWidth;
+  const hgt = pop.offsetHeight;
+  const below = b.bottom + 4 + hgt <= s.bottom || b.top - 4 - hgt < s.top;
+  pop.style.top = `${(below ? b.bottom + 4 : b.top - 4 - hgt) - g.top}px`;
+  pop.style.left = `${Math.max(0, Math.min(b.left - g.left, g.width - w))}px`;
+}
+
+let ttPopBy = null;
+
+function setTtPop(key, by = null) {
+  if ((key || null) === ui.ttPop) return;
+  ui.ttPop = key || null;
+  ttPopBy = key ? by : null;
+  if (!store.server || setupStep(store.server) || ui.tab !== "plan") return;
+  const tt = $("r-tt");
+  if (!tt) return;
+  patch(tt, renderTimetable(buildModel(store)));
+  tickAges(tt);
+  placeTtPop();
+}
+
 document.addEventListener("mouseover", (e) => {
   if (ui.dragId) return;
+  const block = e.target.closest?.(".tt-block[data-pop]");
+  if (block) setTtPop(block.dataset.pop, "hover");
+  else if (ui.ttPop && ttPopBy === "hover") setTtPop(null);
   if (ui.picker) {
     const pickerItem = e.target.closest?.(".picker-item[data-class]");
     if (pickerItem) {
@@ -403,6 +687,15 @@ document.addEventListener("mouseover", (e) => {
   setHover(host?.dataset.item || null);
 });
 
+document.addEventListener("mouseleave", () => {
+  setHover(null);
+  setTtPop(null);
+});
+window.addEventListener("blur", () => {
+  setHover(null);
+  setTtPop(null);
+});
+
 document.addEventListener("mouseout", (e) => {
   if (!ui.picker || !ui.previewClassId) return;
   const fromItem = e.target.closest?.(".picker-item[data-class]");
@@ -412,6 +705,11 @@ document.addEventListener("mouseout", (e) => {
 });
 
 document.addEventListener("focusin", (e) => {
+  const block = e.target.closest?.(".tt-block[data-pop]");
+  if (!restoringFocus) {
+    if (block && block.matches(":focus-visible")) setTtPop(block.dataset.pop, "focus");
+    else if (ui.ttPop && ttPopBy === "focus" && !block) setTtPop(null);
+  }
   if (ui.picker) {
     const pickerItem = e.target.closest?.(".picker-item[data-class]");
     if (pickerItem) {
@@ -470,6 +768,7 @@ document.addEventListener("keydown", (e) => {
   const t = e.target;
   const typing = t.matches?.("input, select, textarea");
   if (e.key === "Escape") {
+    if (ui.ttPop) setTtPop(null);
     if (ui.modal) closeModal();
     else if (ui.picker) {
       ui.picker = null;
@@ -510,17 +809,10 @@ document.addEventListener("keydown", (e) => {
     moveCellFocus(t, e.key);
     return;
   }
-  if (t.classList?.contains("plan-row")) {
-    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-      e.preventDefault();
-      moveItem(t.dataset.item, e.key === "ArrowUp" ? -1 : 1);
-      return;
-    }
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      ACTIONS["select-item"](t);
-      return;
-    }
+  if (t.classList?.contains("plan-toggle") && e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    e.preventDefault();
+    moveItem(t.dataset.item, e.key === "ArrowUp" ? -1 : 1);
+    return;
   }
   if (!e.altKey && !e.ctrlKey && !e.metaKey && ["1", "2", "3", "4"].includes(e.key) && store.server && !setupStep(store.server)) {
     ACTIONS.tab({ dataset: { tab: ["plan", "catalog", "log", "settings"][Number(e.key) - 1] } });
@@ -533,9 +825,18 @@ function clearDropMarks() {
   for (const r of document.querySelectorAll(".plan-row.drop-before, .plan-row.drop-after")) r.classList.remove("drop-before", "drop-after");
 }
 
+let selectPlanText = false;
+document.addEventListener("pointerdown", (e) => {
+  selectPlanText = Boolean(e.target.closest?.(".plan-expand, .plan-reason"));
+});
+
 document.addEventListener("dragstart", (e) => {
   const row = e.target.closest?.(".plan-row");
   if (!row) return;
+  if (selectPlanText || ui.dragId) {
+    e.preventDefault();
+    return;
+  }
   ui.dragId = row.dataset.item;
   e.dataTransfer.effectAllowed = "move";
   e.dataTransfer.setData("text/plain", ui.dragId);
@@ -576,6 +877,8 @@ document.addEventListener("dragend", () => {
 
 // --- Boot ---------------------------------------------------------------------------------
 
+window.addEventListener("pointerdown", unlockAudio, { passive: true });
+window.addEventListener("keydown", unlockAudio);
 api.subscribe(onEvent);
 render();
-resync();
+if (!resyncing) resync();

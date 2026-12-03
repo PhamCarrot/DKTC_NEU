@@ -28,6 +28,7 @@ class BudgetBlocked(RuntimeError):
 class Ticket:
     priority: int
     granted_at: float
+    dispatched: bool = False
 
 
 class RequestBudget:
@@ -47,10 +48,12 @@ class RequestBudget:
         self.in_flight = 0
         self.max_seen_in_flight = 0
         self._sent: deque[float] = deque()
+        self._preparing = 0
         self._recent_rate: deque[float] = deque()
         self._latencies: deque[float] = deque(maxlen=20)
         self._waiters: list[tuple[int, int]] = []
         self._seq = itertools.count()
+        self._closed = False
         self.backoff_until = 0.0
         self.consecutive_403 = 0
         self.circuit_open = False
@@ -72,6 +75,8 @@ class RequestBudget:
             heapq.heappush(self._waiters, me)
             try:
                 while True:
+                    if self._closed:
+                        raise BudgetBlocked("closed", "Ứng dụng đang dừng.")
                     if self.circuit_open:
                         raise BudgetBlocked("circuit_open", "Ngắt mạch sau 3 lần HTTP 403 liên tiếp; chờ người dùng bấm thử lại.")
                     now = self._clock()
@@ -81,10 +86,8 @@ class RequestBudget:
                         heapq.heappop(self._waiters)
                         self.in_flight += 1
                         self.max_seen_in_flight = max(self.max_seen_in_flight, self.in_flight)
-                        self._sent.append(now)
+                        self._preparing += 1
                         self._tokens -= 1.0
-                        self._recent_rate.append(now)
-                        self.total_sent += 1
                         self._cond.notify_all()
                         return Ticket(int(priority), now)
                     if deadline is not None:
@@ -100,6 +103,11 @@ class RequestBudget:
                     self._cond.notify_all()
                 raise
 
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
     def _wait_needed(self, me, now: float) -> float:
         if self._waiters[0] != me:
             return 0.05
@@ -110,8 +118,11 @@ class RequestBudget:
         while self._sent and now - self._sent[0] >= self.window:
             self._sent.popleft()
         cap = int(self.effective_cap())
-        if len(self._sent) >= cap:
-            return self._sent[len(self._sent) - cap] + self.window - now + 0.001
+        available = cap - self._preparing
+        if available <= 0:
+            return 0.05
+        if len(self._sent) >= available:
+            return self._sent[len(self._sent) - available] + self.window - now + 0.001
         rate = cap / self.window
         self._tokens = min(self.burst, cap, self._tokens + (now - self._refill_at) * rate)
         self._refill_at = now
@@ -119,11 +130,22 @@ class RequestBudget:
             return (1.0 - self._tokens) / rate + 0.0005
         return 0.0
 
+    def mark_dispatched(self, ticket: Ticket) -> None:
+        with self._cond:
+            now = self._clock()
+            ticket.dispatched = True
+            self._preparing -= 1
+            self._sent.append(now)
+            self._recent_rate.append(now)
+            self.total_sent += 1
+
     def release(self, ticket: Ticket | None, *, status: int | None = None, latency_s: float | None = None,
                 retry_after: float | None = None, soft_block: bool = False, error: str | None = None) -> None:
         with self._cond:
             if ticket is not None:
                 self.in_flight = max(0, self.in_flight - 1)
+                if not ticket.dispatched:
+                    self._preparing -= 1
             now = self._clock()
             if latency_s is not None:
                 self._latencies.append(float(latency_s))

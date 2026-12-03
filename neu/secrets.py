@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+from pathlib import Path
 
 log = logging.getLogger("neu.secrets")
 
@@ -32,11 +35,25 @@ def store_password(secret: str, key: str, service: str = REDESIGN_SERVICE) -> bo
 
 class KeyringSecretStore:
 
-    def __init__(self, service: str = REDESIGN_SERVICE):
-        self.service = service
+    def __init__(self, service: str = REDESIGN_SERVICE, *, profile_dir: Path | str | None = None,
+                 migrate_legacy: bool = False):
+        scope = os.path.normcase(str(Path(profile_dir).resolve())) if profile_dir is not None else None
+        self.service = f"{service}-{hashlib.sha256(scope.encode('utf-8')).hexdigest()[:20]}" if scope else service
+        self._legacy_service = service if scope and migrate_legacy else None
 
     def get(self, key: str) -> str | None:
-        return _keyring().get_password(self.service, key)
+        kr = _keyring()
+        value = kr.get_password(self.service, key)
+        if value is None and self._legacy_service:
+            value = kr.get_password(self._legacy_service, key)
+            if value is not None:
+                try:
+                    self.set(key, value)
+                except Exception as error:
+                    log.warning("Không chuyển được bí mật sang hồ sơ mới: %s", type(error).__name__)
+                else:
+                    self._delete(kr, self._legacy_service, key)
+        return value
 
     def set(self, key: str, value: str) -> None:
         if not store_password(value, key, self.service):
@@ -44,10 +61,16 @@ class KeyringSecretStore:
 
     def delete(self, key: str) -> None:
         kr = _keyring()
+        self._delete(kr, self.service, key)
+        if self._legacy_service:
+            self._delete(kr, self._legacy_service, key)
+
+    @staticmethod
+    def _delete(kr, service: str, key: str) -> None:
         try:
-            kr.delete_password(self.service, key)
+            kr.delete_password(service, key)
         except Exception as e:
-            log.info("không xóa được bí mật %s/%s (%s)", self.service, key, type(e).__name__)
+            log.info("không xóa được bí mật (%s)", type(e).__name__)
 
     def has(self, key: str) -> bool:
         try:

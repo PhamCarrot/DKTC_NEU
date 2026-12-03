@@ -1,4 +1,5 @@
-import { gateMeta, h } from "./model.js";
+import { attemptResolutionButtons, canResolvePlanItem, gateMeta, h } from "./model.js";
+import { attemptTurnActive } from "./schedule.js";
 
 export function semesterOptions(semesters, current) {
   const curKey = current?.semester_key || "";
@@ -37,7 +38,7 @@ export function renderSidebar(m) {
   const { s, ui, store } = m;
   const sess = s.session || {};
   const gateOpen = s.gate?.status === "open";
-  const auto = !!s.settings?.auto_register_enabled;
+  const auto = !m.readOnly && !!s.settings?.auto_register_enabled;
   const unconfirmed = store.attempts.filter((a) => a.outcome === "unconfirmed" && !a.reconciled).length;
   const inflight = store.attempts.filter((a) => a.outcome == null).length;
   const catalogErr = (store.catalogTypes || []).some((t) => !t.ok);
@@ -54,7 +55,7 @@ export function renderSidebar(m) {
 
   return `
   <div class="side-head">
-    <div class="brand">DKTC_NEU</div>
+    ${m.readOnly ? `<div class="side-brand"><div class="brand">DKTC_NEU</div><span class="tag yellow" title="App đang chạy với --read-only. Mọi lệnh ghi tới portal đều bị chặn.">Chỉ đọc</span></div>` : `<div class="brand">DKTC_NEU</div>`}
     <div class="side-account" title="${h(sess.full_name || "")}">${h(sess.username || "")} · ${h(sess.full_name || "")}</div>
     <label class="sr-only" for="sem-select">Học kỳ đang soạn</label>
     <select id="sem-select" class="side-select" data-change="set-semester" title="${gateOpen ? "Không đổi được học kỳ khi cổng đang mở" : "Học kỳ đang soạn lịch"}"${gateOpen ? " disabled" : ""}>
@@ -74,7 +75,7 @@ export function renderSidebar(m) {
     <div class="side-label">Trạng thái</div>
     <div class="prop-row">
       <button type="button" id="master-switch" class="prop switch-row${auto ? " on" : ""}" data-act="toggle-auto" aria-pressed="${auto}"
-        title="${auto ? "Bấm để tắt ngay. Bot vẫn canh và báo, không gửi lệnh tự động." : "Bấm để bật. Sẽ hỏi xác nhận trước."}">
+        title="${m.readOnly ? "Không bật được tự đăng ký ở chế độ chỉ đọc (--read-only)." : auto ? "Bấm để tắt ngay. Bot vẫn canh và báo, không gửi lệnh tự động." : "Bấm để bật. Sẽ hỏi xác nhận trước."}"${m.readOnly ? " disabled" : ""}>
         <span class="prop-k">Tự đăng ký</span>
         <span class="switch-line"><span class="switch" aria-hidden="true"><span class="switch-thumb"></span></span><span class="switch-text">${auto ? "BẬT" : "TẮT"}</span></span>
       </button>
@@ -102,13 +103,36 @@ function alertActions(a, m) {
         ? `<button type="button" class="btn xs" data-act="ack-mismatch">Soạn theo ${h(m.s.gate?.term_id || "kỳ của cổng")}…</button>`
         : `<button type="button" class="btn xs danger" data-act="gate-ack">Xác nhận đợt ${h(m.s.gate?.turn_id || "mới")}</button>`);
       break;
-    case "resume_or_pick_slot":
-      if (a.item_id) {
-        out.push(`<button type="button" class="btn xs ghost" data-act="show-item" data-item="${h(a.item_id)}">Xem mục</button>`);
-        out.push(`<button type="button" class="btn xs" data-act="pick-for-item" data-item="${h(a.item_id)}">Tìm lớp khác cùng ca</button>`);
-        out.push(`<button type="button" class="btn xs primary" data-act="resume-item" data-item="${h(a.item_id)}">Tiếp tục canh</button>`);
+    case "resume_or_pick_slot": {
+      const item = m.s.plan?.find((it) => it.id === a.item_id);
+      if (item) {
+        out.push(`<button type="button" class="btn xs ghost" data-act="show-item" data-item="${h(item.id)}">Xem mục</button>`);
+        out.push(`<button type="button" class="btn xs" data-act="pick-for-item" data-item="${h(item.id)}">Tìm lớp khác cùng ca</button>`);
+        if (["stopped", "paused", "lost_seat"].includes(item.state)) {
+          out.push(`<button type="button" class="btn xs primary" data-act="resume-item" data-item="${h(item.id)}">Tiếp tục canh</button>`);
+        }
       }
       break;
+    }
+    case "resolve_unconfirmed": {
+      const item = m.s.plan?.find((it) => it.id === a.item_id);
+      const attempt = a.attempt_id || (!a.item_id && a.id.startsWith("unconfirmed-turn-")
+        ? a.id.slice("unconfirmed-turn-".length) : null);
+      if (item) {
+        out.push(`<button type="button" class="btn xs ghost" data-act="show-item" data-item="${h(item.id)}">Xem mục</button>`);
+        if (canResolvePlanItem(item, m.s.gate)) {
+          out.push(`<button type="button" class="btn xs" data-act="resolve-unconfirmed" data-item="${h(item.id)}">Mở khóa (đã kiểm)</button>`);
+        }
+      }
+      if (attempt && (!item || item.requires_attempt_resolution)) {
+        const att = m.store.attempts?.find((row) => row.attempt_id === attempt)
+          ?? m.s.recent_attempts?.find((row) => row.attempt_id === attempt);
+        if (!att || (att.outcome === "unconfirmed" && !att.reconciled && !attemptTurnActive(att, m.s))) {
+          out.push(attemptResolutionButtons(attempt));
+        }
+      }
+      break;
+    }
     case "relogin":
       out.push(`<button type="button" class="btn xs danger" data-act="relogin">Đăng nhập lại</button>`);
       break;
@@ -134,6 +158,10 @@ export function renderAlerts(m) {
       <div class="alert-row-actions">${alertActions(a, m)}</div>
     </div>`);
   }
-  return rows.join("");
+  const count = (m.s.alerts || []).length;
+  const expanded = !!m.ui?.alertsExpanded;
+  const more = rows.length > 1
+    ? `<div class="alerts-foot"><button type="button" class="alerts-more" data-act="toggle-alerts" aria-expanded="${expanded}">${expanded ? "Thu gọn cảnh báo" : `Còn ${rows.length - 1} cảnh báo · Mở rộng`}</button></div>`
+    : "";
+  return `${count ? `<div class="alert-count" role="status">${count} cảnh báo</div>` : ""}${rows.join("")}${more}`;
 }
-

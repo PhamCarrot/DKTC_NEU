@@ -8,6 +8,7 @@ import {
   formatWeeksCompact,
   gdtcShiftForSlot,
   intersectNums,
+  periodGroups,
   periodTimeRange,
   slotOutOfRange,
 } from "./schedule.js";
@@ -59,9 +60,10 @@ function toPieces(blocks, week) {
     for (const slot of b.cls.slots || []) {
       if (week !== "all" && !slot.weeks.includes(week)) continue;
       if (slotOutOfRange(slot)) continue;
-      const ps = [...slot.periods].sort((a, c) => a - c);
-      if (ps[0] < 1 || ps[ps.length - 1] > MAX_GRID_PERIOD) continue;
-      out.push({ b, slot, day: slot.day, p0: ps[0], p1: ps[ps.length - 1], conflicts: [] });
+      for (const ps of periodGroups(slot.periods)) {
+        out.push({ b, slot: { ...slot, periods: ps }, source: slot,
+                   day: slot.day, p0: ps[0], p1: ps.at(-1), conflicts: [] });
+      }
     }
   }
   return out;
@@ -134,7 +136,7 @@ function tagFor(pc) {
   return { text: pos, tone: b.kind === "primary" ? tone : "" };
 }
 
-function blockHtml(pc, lane, m, focus) {
+function blockHtml(pc, lane, m, focus, pop) {
   const { b, slot } = pc;
   const cls = b.cls;
   const sm = seatMeta(cls);
@@ -146,7 +148,7 @@ function blockHtml(pc, lane, m, focus) {
     backup: "is-backup",
   }[b.kind];
   const tag = tagFor(pc);
-  const gdtc = gdtcShiftForSlot(cls, slot);
+  const gdtc = gdtcShiftForSlot(cls, pc.source);
   if (gdtc && !gdtc.known) {
     tag.text = `${tag.text} Ca?`;
     if (tag.tone !== "danger") tag.tone = "warn";
@@ -182,28 +184,34 @@ function blockHtml(pc, lane, m, focus) {
     `data-day="${slot.day}"`,
     `data-period="${pc.p0}"`,
   ].join(" ");
+  const popKey = `${cls.class_id}|${slot.day}|${pc.p0}`;
+  const popActive = pop && pop.key === popKey;
+  if (popActive) pop.lines = lines;
   const classes = ["tt-block", kindCls];
   if (conflictWeeks.length) classes.push("is-conflict");
   if (focused) classes.push("is-focused");
   if (b.stopped) classes.push("is-stopped");
   if (b.item && b.kind === "primary") classes.push(`st-${b.item.state}`);
-  return `<button type="button" class="${classes.join(" ")}" ${attrs} title="${h(lines.join("\n"))}">
+  return `<button type="button" class="${classes.join(" ")}" ${attrs} data-pop="${h(popKey)}"${popActive ? ` aria-describedby="tt-pop"` : ` title="${h(lines.join("\n"))}"`}>
     <span class="tt-block-top"><span class="tt-block-tag ${tag.tone}">${h(tag.text)}</span><span class="tt-block-title">${h(cls.course_name)}</span></span>
     <span class="tt-block-meta"><span class="tt-wk${conflictWeeks.length ? " conflict" : ""}">${label}</span><span class="tt-seat seat-${sm.tone}">${h(sm.short)}</span></span>
     <span class="tt-block-sub">${h(subText)}</span>
   </button>`;
 }
 
-function laneHtml(lane, col, m, focus) {
+const ROW_MIN = 46;
+const D3_BLOCK = 32;
+
+function laneHtml(lane, col, m, focus, pop) {
   const n = lane.items.length;
   const visible = n > 3 ? lane.items.slice(0, 2) : lane.items;
   const more = n - visible.length;
   const density = Math.min(visible.length + (more ? 1 : 0), 3);
   const moreBtn = more
-    ? `<button type="button" class="tt-more" data-act="open-slot" data-day="${lane.day}" data-period="${lane.lo}">+${more} lớp nữa</button>`
+    ? `<button type="button" class="tt-more" data-act="open-slot" data-day="${lane.day}" data-period="${lane.lo}" data-period-end="${lane.hi}">+${more} lớp nữa</button>`
     : "";
   return `<div class="tt-lane d${density}" style="grid-column:${col};grid-row:${lane.lo + 1} / ${lane.hi + 2}">${visible
-    .map((pc) => blockHtml(pc, lane, m, focus))
+    .map((pc) => blockHtml(pc, lane, m, focus, pop))
     .join("")}${moreBtn}</div>`;
 }
 
@@ -266,7 +274,7 @@ export function renderTimetable(m) {
     return `<span class="tt-dp-mark" style="grid-column:${colOf.get(pc.day)};grid-row:${pc.p0 + 1}" title="${h(tip)}" aria-label="${h(tip)}"></span>`;
   });
 
-  const selHtml = sel
+  const selHtml = sel && colOf.has(sel.day) && PERIODS.includes(sel.period)
     ? `<div class="tt-sel" style="grid-column:${colOf.get(sel.day)};grid-row:${sel.period + 1}" aria-hidden="true"></div>`
     : "";
 
@@ -284,10 +292,10 @@ export function renderTimetable(m) {
         : "Chưa kiểm được";
     previewHtml = (previewCls.slots || [])
       .filter((s) => (week === "all" || s.weeks.includes(week)) && !slotOutOfRange(s) && colOf.has(s.day))
+      .flatMap((s) => periodGroups(s.periods).map((ps) => ({ ...s, periods: ps })))
       .map((s) => {
-        const ps = [...s.periods].sort((a, c) => a - c);
-        const p0 = ps[0];
-        const p1 = ps[ps.length - 1];
+        const p0 = s.periods[0];
+        const p1 = s.periods.at(-1);
         return `<div class="tt-preview${hasConflict ? " is-conflict" : ""}" data-preview-class="${h(previewCls.class_id)}" style="grid-column:${colOf.get(s.day)};grid-row:${p0 + 1} / ${p1 + 2}" aria-hidden="true">
           <span class="tt-preview-head"><span class="tt-preview-title">${h(previewCls.course_name)}</span>${hasConflict ? `<span class="tt-preview-warn">${h(warnText)}</span>` : ""}</span>
           <span class="tt-preview-sub">${h(shortCid(previewCls.class_id))} · ${h(formatWeeksCompact(s.weeks))}</span>
@@ -296,26 +304,49 @@ export function renderTimetable(m) {
       .join("");
   }
 
-  const weeks = weekOptions(store.classes);
+  const pop = { key: ui.ttPop, lines: null };
+  const laneMarkup = lanes.map((l) => laneHtml(l, colOf.get(l.day), m, focus, pop)).join("");
+  const popHtml = pop.lines
+    ? `<div id="tt-pop" class="tt-pop" role="tooltip">${pop.lines.map((line) => `<span>${h(line)}</span>`).join("")}</div>`
+    : "";
+  const rowMin = PERIODS.map(() => ROW_MIN);
+  for (const lane of lanes) {
+    const shown = Math.min(lane.items.length, 3);
+    if (shown < 3) continue;
+    const per = Math.ceil((shown * D3_BLOCK + (shown - 1) * 2 + 4) / (lane.hi - lane.lo + 1));
+    for (let p = lane.lo; p <= lane.hi; p++) rowMin[p - 1] = Math.max(rowMin[p - 1], per);
+  }
+
   const allKnown = [...m.classById.values()];
+  const weeks = weekOptions(allKnown);
   const unparsed = allKnown.filter((c) => !c.parse_ok);
   const outside = allKnown.filter((c) => c.parse_ok && (c.slots || []).some(slotOutOfRange));
   const gdtcUnknown = allKnown.filter((c) => c.parse_ok && (c.slots || []).some((s) => gdtcShiftForSlot(c, s)?.known === false));
   const anyHidden = hidden.length > 0;
   const focusItem = focus ? m.itemById(focus) : null;
 
-  const chipStrip = (items, cls, title, heading, act) => {
+  const countButton = (items, cls, title, heading, act) => {
     if (!items.length) return "";
-    return `<div class="unparsed-strip ${cls}" role="note" title="${h(title)}">
-      <strong>${h(heading)} (${items.length})</strong>
-      ${items
-        .map((c) => {
-          const ref = m.itemOf(c.class_id);
-          return `<button type="button" class="unparsed-chip" data-act="${act}" title="${h(c.schedule_raw)}">${ref ? `<span class="mono">#${ref.item.position + 1}</span>` : ""}${h(c.course_name)} <span class="mono">${h(shortCid(c.class_id))}</span></button>`;
-        })
-        .join("")}
-    </div>`;
+    const names = items.map((c) => {
+      const ref = m.itemOf(c.class_id);
+      return `${ref ? `#${ref.item.position + 1} ` : ""}${c.course_name} ${shortCid(c.class_id)}`;
+    });
+    const listed = names.length > 5 ? [...names.slice(0, 5), `và ${names.length - 5} lớp khác`] : names;
+    return `<button type="button" class="foot-count ${cls}" data-act="${act}" title="${h(`${title}:\n${names.join("\n")}`)}" aria-label="${h(`${heading} ${items.length}: ${listed.join(", ")}`)}">${h(heading)} <strong>${items.length}</strong></button>`;
   };
+  const counts = [
+    countButton(unparsed, "is-unparsed", "Không xếp được lên lưới và luôn bị coi là có thể trùng", "Lịch không đọc được", "open-unparsed"),
+    countButton(outside, "is-outside", "Lớp có tiết ngoài khung 1–9 nên không hiện trên lưới tuần, vẫn giữ đầy đủ để bạn xem và chọn", "Ngoài khung 1–9", "open-outside"),
+    countButton(gdtcUnknown, "is-gdtc", "Ca GDTC chưa nhận diện được từ dữ liệu tiết; vẫn giữ lớp để bạn kiểm tra", "Ca GDTC chưa rõ", "open-gdtc-unknown"),
+  ].filter(Boolean);
+  const legend = `<div class="legend" aria-label="Chú giải">
+      <span class="legend-item"><span class="swatch reg"></span>Đã ĐK</span>
+      <span class="legend-item"><span class="swatch primary"></span>Chính</span>
+      <span class="legend-item"><span class="swatch held"></span>Giữ DP</span>
+      <span class="legend-item"><span class="swatch backup"></span>Dự phòng</span>
+      <span class="legend-item"><span class="swatch conflict"></span>Trùng tuần</span>
+      ${anyHidden && !ui.showAllBackups ? `<span class="legend-item" title="Ô có lớp dự phòng đang ẩn"><span class="swatch corner"></span>DP ẩn</span>` : ""}
+    </div>`;
 
   return `
   <div class="pane-bar">
@@ -330,21 +361,13 @@ export function renderTimetable(m) {
     </div>
   </div>
   <div class="grid-scroll" data-scroll-key="grid">
-    <div class="tt-grid" style="grid-template-columns:52px ${cols}">
-      ${head}${cells.join("")}${lanes.map((l) => laneHtml(l, colOf.get(l.day), m, focus)).join("")}${marks.join("")}${selHtml}${previewHtml}
+    <div class="tt-grid" style="grid-template-columns:52px ${cols};grid-template-rows:28px ${rowMin.map((v) => `minmax(${v}px, 1fr)`).join(" ")}">
+      ${head}${cells.join("")}${laneMarkup}${marks.join("")}${selHtml}${previewHtml}${popHtml}
     </div>
   </div>
-  <div class="grid-foot">
-    <div class="legend" aria-label="Chú giải">
-      <span class="legend-item"><span class="swatch reg"></span>Đã ĐK</span>
-      <span class="legend-item"><span class="swatch primary"></span>Chính</span>
-      <span class="legend-item"><span class="swatch held"></span>Giữ DP</span>
-      <span class="legend-item"><span class="swatch backup"></span>Dự phòng</span>
-      <span class="legend-item"><span class="swatch conflict"></span>Trùng tuần</span>
-      ${anyHidden && !ui.showAllBackups ? `<span class="legend-item" title="Ô có lớp dự phòng đang ẩn"><span class="swatch corner"></span>DP ẩn</span>` : ""}
-    </div>
-    ${chipStrip(unparsed, "", "Không xếp được lên lưới và luôn bị coi là có thể trùng", "Lịch không đọc được", "open-unparsed")}
-    ${chipStrip(outside, "outside-strip", "Lớp có tiết ngoài khung 1–9 nên không hiện trên lưới tuần, vẫn giữ đầy đủ để bạn xem và chọn", "Ngoài khung 1–9", "open-outside")}
-    ${chipStrip(gdtcUnknown, "outside-strip gdtc-unknown-strip", "Ca GDTC chưa nhận diện được từ dữ liệu tiết; vẫn giữ lớp để bạn kiểm tra", "Ca GDTC chưa rõ", "open-gdtc-unknown")}
+  <div class="grid-foot${counts.length ? " has-counts" : ""}">
+    ${counts.length ? `<div class="foot-counts" role="group" aria-label="Lớp không hiện trên lưới">${counts.join(`<span class="foot-sep" aria-hidden="true">·</span>`)}</div>` : ""}
+    <div class="legend-inline">${legend}</div>
+    ${counts.length ? `<details class="legend-pop"${ui.legendOpen ? " open" : ""}><summary class="legend-summary">Chú giải</summary>${legend}</details>` : ""}
   </div>`;
 }

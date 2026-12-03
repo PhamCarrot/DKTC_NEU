@@ -12,6 +12,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory, stream
 from werkzeug.exceptions import HTTPException
 
 from neu.engine.runtime import ApiError, Runtime
+from neu.registrar import normalize_regist_type
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 TOKEN_PLACEHOLDER = "%%NEU_MUTATION_TOKEN%%"
@@ -20,14 +21,16 @@ CSP = ("default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'se
        "img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 
 
-def _sse(event_id: str, event: str, data) -> str:
-    return f"id: {event_id}\nevent: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+def _sse(event_id: str | None, event: str, data) -> str:
+    prefix = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
 
 def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None) -> Flask:
     ui_dir = Path(ui_dir).resolve()
     app = Flask(__name__, static_folder=None)
     app.config["NEU_TOKEN"] = token or secrets.token_hex(32)
+    app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
     app.json.ensure_ascii = False
     rt = runtime
 
@@ -36,27 +39,31 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
         resp.status_code = status
         return resp
 
-    def host_ok(value: str | None, *, same_port: bool) -> bool:
-        if not value:
-            return True
-        parts = urlsplit(value if "://" in value else "http://" + value)
-        if (parts.hostname or "").lower() not in LOCAL_HOSTS:
-            return False
-        if same_port:
-            server_port = urlsplit("http://" + (request.host or "")).port
-            return parts.port == server_port
-        return True
+    def local_port(value: str | None, *, host: bool = False) -> int | None:
+        if not value or any(c.isspace() for c in value):
+            return None
+        try:
+            parts = urlsplit(f"{request.scheme}://{value}" if host else value)
+            if (parts.scheme not in ("http", "https") or parts.hostname not in LOCAL_HOSTS
+                    or parts.username is not None or parts.password is not None
+                    or (host and (parts.path or parts.query or parts.fragment))):
+                return None
+            return parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            return None
 
     @app.before_request
     def guard():
-        if not host_ok(request.host, same_port=False):
+        raw_host = request.environ.get("HTTP_HOST")
+        if local_port(raw_host, host=True) is None or not request.host:
             return err(403, "foreign_host", "Host không phải máy này.")
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             sent = request.headers.get("X-NEU-Token", "")
             if not hmac.compare_digest(sent.encode(), app.config["NEU_TOKEN"].encode()):
                 return err(403, "invalid_token", "Phiên server đã khởi động lại hoặc thiếu token. Tải lại trang (F5).")
             for header in ("Origin", "Referer"):
-                if not host_ok(request.headers.get(header), same_port=True):
+                expected = request.environ.get("SERVER_PORT") or local_port(raw_host, host=True)
+                if header in request.headers and local_port(request.headers[header]) != int(expected):
                     return err(403, "foreign_origin", "Yêu cầu đến từ nguồn ngoài máy này.")
         return None
 
@@ -84,16 +91,34 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
     @app.errorhandler(Exception)
     def crash(e: Exception):
         if isinstance(e, HTTPException):
-            return err(e.code or 500, "http_error", e.description or "Lỗi HTTP.")
-        app.logger.exception("lỗi không lường trước: %s", e)
+            return err(e.code or 500, "payload_too_large" if e.code == 413 else "http_error",
+                       e.description or "Lỗi HTTP.")
+        app.logger.error("lỗi không lường trước: %s", type(e).__name__)
         return err(500, "internal_error", f"Lỗi nội bộ ({type(e).__name__}).")
 
     def body() -> dict:
+        if not request.get_data(cache=True):
+            return {}
         data = request.get_json(silent=True)
-        if data is None:
-            data = {}
         if not isinstance(data, dict):
             raise ApiError(400, "invalid_body", "Body phải là JSON object.")
+        return data
+
+    def action_body() -> dict:
+        data = body()
+        for key in ("class_id", "from_class_id", "to_class_id", "regist_type", "from_regist_type", "to_regist_type",
+                    "item_id", "precheck_id"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise ApiError(400, "invalid_body", f"{key} phải là chuỗi.")
+        for key in ("regist_type", "from_regist_type", "to_regist_type"):
+            if data.get(key):
+                try:
+                    data[key] = normalize_regist_type(data[key])
+                except ValueError as error:
+                    raise ApiError(400, "invalid_body", f"{key} không hợp lệ.") from error
+        for key in ("acknowledge_warnings", "confirm_cross_course_risk"):
+            if key in data and not isinstance(data[key], bool):
+                raise ApiError(400, "invalid_body", f"{key} phải là true/false.")
         return data
 
     @app.get("/")
@@ -103,9 +128,18 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
 
     @app.get("/<path:filename>")
     def ui_file(filename: str):
-        if filename.startswith("api/") or filename == "index.html":
+        parts = filename.split("/")
+        if (parts[0].lower() == "api" or ":" in filename or "\\" in filename
+                or any(not part or part.endswith((".", " ")) for part in parts)):
             return err(404, "not_found", "Không có đường dẫn này.")
-        resp = send_from_directory(ui_dir, filename)
+        try:
+            target = (ui_dir / filename).resolve(strict=True)
+            relative = target.relative_to(ui_dir)
+        except (OSError, RuntimeError, ValueError):
+            return err(404, "not_found", "Không có đường dẫn này.")
+        if target == (ui_dir / "index.html").resolve():
+            return err(404, "not_found", "Không có đường dẫn này.")
+        resp = send_from_directory(ui_dir, relative.as_posix())
         resp.headers["Cache-Control"] = "no-cache"
         return resp
 
@@ -146,7 +180,9 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
 
     @app.get("/api/classes")
     def classes():
-        return jsonify(classes=rt.classes_view(), catalog_types=rt.catalog_types())
+        course_id = request.args.get("course_id") or None
+        include_hidden = request.args.get("include_hidden", "").lower() in ("1", "true")
+        return jsonify(classes=rt.classes_view(course_id, include_hidden), catalog_types=rt.catalog_types())
 
     @app.post("/api/classes/refresh")
     def refresh():
@@ -175,10 +211,11 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
 
     @app.post("/api/plan/items/<item_id>/resolve-unconfirmed")
     def resolve_unconfirmed(item_id):
-        b = request.get_json(silent=True) or {}
-        if not isinstance(b, dict):
-            raise ApiError(400, "invalid_body", "Body phải là JSON object.")
-        return jsonify(ok=True, **rt.resolve_unconfirmed(item_id, b))
+        return jsonify(ok=True, **rt.resolve_unconfirmed(item_id, body()))
+
+    @app.post("/api/attempts/<attempt_id>/resolve-unconfirmed")
+    def resolve_unconfirmed_attempt(attempt_id):
+        return jsonify(ok=True, **rt.resolve_unconfirmed_attempt(attempt_id, body()))
 
     @app.post("/api/plan/order")
     def order():
@@ -208,19 +245,19 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
 
     @app.post("/api/actions/precheck")
     def precheck():
-        return jsonify(rt.precheck(body()))
+        return jsonify(rt.precheck(action_body()))
 
     @app.post("/api/actions/register")
     def register():
-        return jsonify(ok=True, **rt.register(body()))
+        return jsonify(ok=True, **rt.register(action_body()))
 
     @app.post("/api/actions/drop")
     def drop():
-        return jsonify(ok=True, **rt.drop(body()))
+        return jsonify(ok=True, **rt.drop(action_body()))
 
     @app.post("/api/actions/swap")
     def swap():
-        return jsonify(ok=True, **rt.swap(body()))
+        return jsonify(ok=True, **rt.swap(action_body()))
 
     @app.get("/api/attempts")
     def attempts():
@@ -256,26 +293,34 @@ def create_app(runtime: Runtime, *, ui_dir: Path | str, token: str | None = None
     def events():
         last_id = request.headers.get("Last-Event-ID") or request.args.get("last_event_id")
         bus = rt.bus
-        q = bus.subscribe()
-
         def gen():
+            q = bus.subscribe()
             try:
-                yield "retry: 2000\n\n"
-                yield _sse(bus.next_id(), "ping", {"server_time": time.time()})
                 backlog = bus.since(last_id)
+                yield "retry: 2000\n\n"
+                yield _sse(None, "ping", {"server_time": time.time()})
                 sent = 0
                 if backlog is None:
-                    yield _sse(bus.next_id(), "stream_gap", {"reason": "restart_or_overflow"})
+                    cursor = bus.current_id()
+                    sent = int(cursor.split(":")[1])
+                    yield _sse(cursor, "stream_gap", {"reason": "restart_or_overflow"})
                 else:
                     for ev_id, ev, data in backlog:
                         sent = max(sent, int(ev_id.split(":")[1]))
                         yield _sse(ev_id, ev, data)
                 while not rt._stopping.is_set():
                     if getattr(q, "overflow", False):
-                        yield _sse(bus.next_id(), "stream_gap", {"reason": "restart_or_overflow"})
-                        return
+                        bus.unsubscribe(q)
+                        q = bus.subscribe()
+                        cursor = bus.current_id()
+                        sent = int(cursor.split(":")[1])
+                        yield _sse(cursor, "stream_gap", {"reason": "restart_or_overflow"})
+                        continue
                     try:
-                        ev_id, ev, data = q.get(timeout=KEEPALIVE_SECONDS)
+                        message = q.get(timeout=KEEPALIVE_SECONDS)
+                        if message is None:
+                            return
+                        ev_id, ev, data = message
                     except queue.Empty:
                         yield ": keepalive\n\n"
                         continue

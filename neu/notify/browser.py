@@ -14,35 +14,42 @@ class EventBus:
         self._subs: set[queue.Queue] = set()
         self._lock = threading.Lock()
         self._sub_queue = subscriber_queue
+        self._closed = False
 
     def publish(self, event: str, data) -> str:
         with self._lock:
             self._seq += 1
             ev = (f"{self.epoch}:{self._seq}", event, data)
             self._buffer.append(ev)
-            subs = list(self._subs)
-        for q in subs:
-            try:
-                q.put_nowait(ev)
-            except queue.Full:
-                with self._lock:
+            for q in tuple(self._subs):
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
                     self._subs.discard(q)
-                q.overflow = True  # type: ignore[attr-defined]
-        return ev[0]
+                    q.overflow = True  # type: ignore[attr-defined]
+            return ev[0]
 
     def current_id(self) -> str:
         with self._lock:
             return f"{self.epoch}:{self._seq}"
 
-    def next_id(self) -> str:
+    def close(self) -> None:
         with self._lock:
-            self._seq += 1
-            return f"{self.epoch}:{self._seq}"
+            self._closed = True
+            for q in self._subs:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+            self._subs.clear()
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=self._sub_queue)
         with self._lock:
-            self._subs.add(q)
+            if self._closed:
+                q.put_nowait(None)
+            else:
+                self._subs.add(q)
         return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
@@ -54,7 +61,7 @@ class EventBus:
             return []
         epoch, _, seq = str(last_id).partition(":")
         with self._lock:
-            if epoch != self.epoch or not seq.isdigit():
+            if epoch != self.epoch or len(seq) > 20 or not seq.isascii() or not seq.isdigit():
                 return None
             n = int(seq)
             if n >= self._seq:

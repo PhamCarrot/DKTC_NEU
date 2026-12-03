@@ -30,7 +30,7 @@ export function renderLogin(m) {
       <form class="login-box" data-submit="login" autocomplete="on" novalidate>
         ${steps(step, s)}
         <h1>Đăng nhập tài khoản portal</h1>
-        <p>Dùng mã sinh viên và mật khẩu của tinchi.neu.edu.vn. Bot đăng nhập thay bạn, không cần chạy capture.</p>
+        <p>Dùng mã sinh viên và mật khẩu của tinchi.neu.edu.vn. Bot đăng nhập thay bạn.</p>
         ${locked ? `<div class="precheck-box danger" role="alert">
           <strong>Đăng nhập đang bị ngắt mạch</strong>
           <span>${h(sess.auth_error || "Sai mật khẩu 3 lần liên tiếp. Bot ngừng thử để portal không khóa tài khoản.")}</span>
@@ -66,14 +66,17 @@ export function renderLogin(m) {
             .join("")}
         </fieldset>
         ${L.error ? `<div class="precheck-box danger" role="alert">${h(L.error)}</div>` : ""}
-        <button type="submit" class="btn primary lg"${L.busy ? " disabled" : ""}>Tiếp tục</button>
+        <button type="submit" class="btn primary lg"${L.busy || ui.busy.has("setup-program") ? " disabled" : ""}>Tiếp tục</button>
       </form>
     </div>`;
   }
 
-  const sems = store.semesters || { years: [], terms: [] };
-  const year = L.year || sems.years[0];
-  const term = L.term || sems.terms[sems.terms.length - 1]?.id;
+  const valid = (value) => typeof value === "string" && value.trim() && value !== "null";
+  const years = (store.semesters?.years || []).filter(valid);
+  const terms = (store.semesters?.terms || []).filter((t) => valid(t?.id));
+  const empty = !years.length || !terms.length;
+  const year = L.year || years[0];
+  const term = L.term || terms.at(-1)?.id;
   const closed = s.gate?.status === "closed";
   return `<div class="login-screen">
     <form class="login-box" data-submit="choose-semester">
@@ -82,12 +85,13 @@ export function renderLogin(m) {
       <p>${closed ? "Cổng đăng ký đang đóng (quota trả 204) nên bot chưa biết học kỳ sắp mở." : "Chưa có học kỳ nào được chọn."} Chọn học kỳ bạn muốn soạn lịch. Khi cổng mở, bot đối chiếu với quota và khóa mọi lệnh ghi nếu lệch.</p>
       <div class="field-row two">
         <div class="field-col"><label class="field-label" for="setup-year">Năm học</label>
-          <select id="setup-year" class="input lg" name="year">${sems.years.map((y) => `<option value="${h(y)}"${y === year ? " selected" : ""}>${h(y)}</option>`).join("")}</select></div>
+          <select id="setup-year" class="input lg" name="year">${years.map((y) => `<option value="${h(y)}"${y === year ? " selected" : ""}>${h(y)}</option>`).join("")}</select></div>
         <div class="field-col"><label class="field-label" for="setup-term">Học kỳ</label>
-          <select id="setup-term" class="input lg" name="term">${sems.terms.map((t) => `<option value="${h(t.id)}"${t.id === term ? " selected" : ""}>${h(t.id)} · ${h(t.name)}</option>`).join("")}</select></div>
+          <select id="setup-term" class="input lg" name="term">${terms.map((t) => `<option value="${h(t.id)}"${t.id === term ? " selected" : ""}>${h(t.id)} · ${h(t.name)}</option>`).join("")}</select></div>
       </div>
       ${L.error ? `<div class="precheck-box danger" role="alert">${h(L.error)}</div>` : ""}
-      <button type="submit" class="btn primary lg"${L.busy ? " disabled" : ""}>Bắt đầu soạn lịch</button>
+      ${empty ? `<p role="status">Chưa tải được danh sách học kỳ. <button type="button" class="btn xs" data-act="retry-state">Thử lại</button></p>` : ""}
+      <button type="submit" class="btn primary lg"${L.busy || ui.busy.has("setup-semester") || empty ? " disabled" : ""}>Bắt đầu soạn lịch</button>
     </form>
   </div>`;
 }

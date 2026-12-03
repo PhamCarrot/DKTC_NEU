@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -11,7 +12,7 @@ import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
-from neu.statefiles import quarantine_corrupt_file
+from neu.statefiles import _replace_with_retry, atomic_write_json, quarantine_corrupt_file
 
 log = logging.getLogger("neu.store")
 
@@ -48,7 +49,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   attempt_id TEXT PRIMARY KEY, parent_attempt_id TEXT, item_id TEXT, class_id TEXT, course_id TEXT,
   regist_type TEXT, action TEXT NOT NULL, trigger TEXT NOT NULL, intent_at REAL NOT NULL, fired_at REAL,
   outcome TEXT, outcome_at REAL, reconciled INTEGER NOT NULL DEFAULT 0, reason TEXT, http_status INTEGER,
-  latency_ms INTEGER, turn_id TEXT, semester_key TEXT, response TEXT);
+  latency_ms INTEGER, turn_id TEXT, semester_key TEXT, response TEXT,
+  old_class_id TEXT, program_id TEXT, swap_target_class_id TEXT, rollback_credits REAL);
 CREATE INDEX IF NOT EXISTS attempts_open ON attempts(outcome);
 CREATE TABLE IF NOT EXISTS seat_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, class_id TEXT NOT NULL, semester_key TEXT,
@@ -120,7 +122,9 @@ class Store:
             finally:
                 conn.close()
         except sqlite3.DatabaseError as e:
-            return str(e)
+            if getattr(e, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                return "SQLite không đọc được cấu trúc dữ liệu"
+            raise
         result = "; ".join(str(r[0]) for r in rows)
         return None if result == "ok" else result
 
@@ -130,12 +134,22 @@ class Store:
             if problem:
                 self._quarantine(problem)
         self._w = self._connect()
-        self._w.executescript(SCHEMA)
-        cols = {r[1] for r in self._w.execute("PRAGMA table_info(plan_options)")}
-        if "credits" not in cols:
-            self._w.execute("ALTER TABLE plan_options ADD COLUMN credits REAL")
-        self.prune()
-        self.backup()
+        try:
+            self._w.executescript(SCHEMA)
+            cols = {r[1] for r in self._w.execute("PRAGMA table_info(plan_options)")}
+            if "credits" not in cols:
+                self._w.execute("ALTER TABLE plan_options ADD COLUMN credits REAL")
+            cols = {r[1] for r in self._w.execute("PRAGMA table_info(attempts)")}
+            for column in ("old_class_id", "program_id", "swap_target_class_id"):
+                if column not in cols:
+                    self._w.execute(f"ALTER TABLE attempts ADD COLUMN {column} TEXT")
+            if "rollback_credits" not in cols:
+                self._w.execute("ALTER TABLE attempts ADD COLUMN rollback_credits REAL")
+            self.prune()
+            self.backup()
+        except BaseException:
+            self._w.close()
+            raise
 
     def prune(self) -> None:
         for table in self._keep:
@@ -155,6 +169,7 @@ class Store:
 
     def _quarantine(self, problem: str) -> None:
         log.error("DB HỎNG (%s): %s", self.path, problem)
+        atomic_write_json(self.frozen_marker, {"ts": time.time(), "problem": problem})
         moved = str(quarantine_corrupt_file(self.path))
         for suffix in ("-wal", "-shm"):
             side = Path(str(self.path) + suffix)
@@ -163,8 +178,6 @@ class Store:
                     quarantine_corrupt_file(side)
                 except OSError as e:
                     log.error("không cách ly được %s: %s", side, e)
-        self.frozen_marker.write_text(json.dumps({"ts": time.time(), "problem": problem, "moved_to": moved},
-                                                 ensure_ascii=False), encoding="utf-8")
         self.corruption = {"problem": problem, "moved_to": moved, "ts": time.time()}
         if self._on_corrupt:
             self._on_corrupt(self.corruption)
@@ -179,19 +192,23 @@ class Store:
             pass
 
     def backup(self) -> bool:
-        if self.backups_frozen():
-            return False
         with self._wlock:
+            if self.backups_frozen():
+                return False
             b1, b2 = self.backups
-            tmp = self.data_dir / "neu.db.bak.tmp"
-            dst = sqlite3.connect(str(tmp))
+            fd, tmp = tempfile.mkstemp(prefix="neu.db.bak.", suffix=".tmp", dir=self.data_dir)
+            os.close(fd)
             try:
-                self._w.backup(dst)
+                dst = sqlite3.connect(tmp)
+                try:
+                    self._w.backup(dst)
+                finally:
+                    dst.close()
+                if b1.exists():
+                    _replace_with_retry(str(b1), b2)
+                _replace_with_retry(tmp, b1)
             finally:
-                dst.close()
-            if b1.exists():
-                os.replace(b1, b2)
-            os.replace(tmp, b1)
+                Path(tmp).unlink(missing_ok=True)
         return True
 
     def close(self) -> None:
@@ -229,11 +246,23 @@ class Store:
         conn = getattr(self._local, "conn", None)
         if conn is None:
             conn = self._connect()
-            self._local.conn = conn
             with self._readers_lock:
+                if self._closed:
+                    conn.close()
+                    raise StoreCorrupt("store đã đóng")
                 self._prune_readers()
                 self._readers.append((weakref.ref(threading.current_thread()), conn))
+                self._local.conn = conn
         return conn
+
+    @contextmanager
+    def _read_transaction(self):
+        conn = self._reader()
+        conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            conn.execute("ROLLBACK")
 
     def query(self, sql: str, params=()) -> list[dict]:
         return [_row(r) for r in self._reader().execute(sql, params).fetchall()]
@@ -277,7 +306,8 @@ class Store:
                 "INSERT INTO sync_state(source, last_attempt_at, last_success_at, http_status, row_count, valid,"
                 " semester_key, last_error) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET"
                 " last_attempt_at=excluded.last_attempt_at,"
-                " last_success_at=COALESCE(excluded.last_success_at, sync_state.last_success_at),"
+                " last_success_at=COALESCE(excluded.last_success_at, CASE WHEN sync_state.semester_key"
+                " IS excluded.semester_key THEN sync_state.last_success_at END),"
                 " http_status=excluded.http_status, row_count=excluded.row_count, valid=excluded.valid,"
                 " semester_key=excluded.semester_key, last_error=excluded.last_error",
                 (source, ts, ts if ok else None, http_status, row_count, 1 if ok else 0, semester_key, error))
@@ -336,6 +366,18 @@ class Store:
             " AND c.regist_type=k.regist_type AND c.semester_key=k.semester_key WHERE k.semester_key=? AND k.regist_type!=''"
             " ORDER BY k.course_id, k.class_id", (semester_key,))
 
+    def classes_for_course(self, semester_key: str, course_id: str) -> list[dict]:
+        rows = self.query(
+            "SELECT k.*, c.name AS course_name, c.credits AS credits, c.group_path AS group_path,"
+            " c.is_elective AS is_elective FROM classes k LEFT JOIN courses c ON c.course_id=k.course_id"
+            " AND c.regist_type=k.regist_type AND c.semester_key=k.semester_key"
+            " WHERE k.semester_key=? AND k.course_id=?"
+            " ORDER BY (k.regist_type=''), k.class_id, k.regist_type", (semester_key, course_id))
+        unique = {}
+        for row in rows:
+            unique.setdefault(row["class_id"], row)
+        return list(unique.values())
+
     def class_row(self, semester_key: str, class_id: str, regist_type: str | None = None) -> dict | None:
         sql = ("SELECT k.*, c.name AS course_name, c.credits AS credits, c.group_path AS group_path,"
                " c.is_elective AS is_elective FROM classes k LEFT JOIN courses c ON c.course_id=k.course_id"
@@ -353,11 +395,14 @@ class Store:
         self._note_insert("seat_events")
 
     def plan_items(self, semester_key: str | None = None) -> list[dict]:
-        if semester_key is None:
-            items = self.query("SELECT * FROM plan_items ORDER BY semester_key, position")
-        else:
-            items = self.query("SELECT * FROM plan_items WHERE semester_key=? ORDER BY position", (semester_key,))
-        opts = self.query("SELECT * FROM plan_options ORDER BY item_id, rank")
+        with self._read_transaction():
+            if semester_key is None:
+                items = self.query("SELECT * FROM plan_items ORDER BY semester_key, position")
+                opts = self.query("SELECT * FROM plan_options ORDER BY item_id, rank")
+            else:
+                items = self.query("SELECT * FROM plan_items WHERE semester_key=? ORDER BY position", (semester_key,))
+                opts = self.query("SELECT o.* FROM plan_options o JOIN plan_items p ON p.id=o.item_id"
+                                  " WHERE p.semester_key=? ORDER BY o.item_id, o.rank", (semester_key,))
         by_item: dict[str, list] = {}
         for o in opts:
             by_item.setdefault(o["item_id"], []).append(o)
@@ -366,9 +411,10 @@ class Store:
         return items
 
     def plan_item(self, item_id: str) -> dict | None:
-        it = self.query_one("SELECT * FROM plan_items WHERE id=?", (item_id,))
-        if it:
-            it["options"] = self.query("SELECT * FROM plan_options WHERE item_id=? ORDER BY rank", (item_id,))
+        with self._read_transaction():
+            it = self.query_one("SELECT * FROM plan_items WHERE id=?", (item_id,))
+            if it:
+                it["options"] = self.query("SELECT * FROM plan_options WHERE item_id=? ORDER BY rank", (item_id,))
         return it
 
     def insert_plan_item(self, item: dict, options: list[dict]) -> None:
@@ -427,6 +473,11 @@ class Store:
             for pos, item_id in enumerate(ordered_ids):
                 c.execute("UPDATE plan_items SET position=? WHERE id=? AND semester_key=?", (pos, item_id, semester_key))
 
+    def clear_portal_cache(self) -> None:
+        with self.tx() as c:
+            for table in ("registered", "classes", "courses", "sync_state"):
+                c.execute(f"DELETE FROM {table}")
+
     def replace_registered(self, semester_key: str, rows: list[dict]) -> None:
         with self.tx() as c:
             c.execute("DELETE FROM registered WHERE semester_key=?", (semester_key,))
@@ -442,7 +493,8 @@ class Store:
 
     ATTEMPT_FIELDS = ("attempt_id", "parent_attempt_id", "item_id", "class_id", "course_id", "regist_type", "action",
                       "trigger", "intent_at", "fired_at", "outcome", "outcome_at", "reconciled", "reason",
-                      "http_status", "latency_ms", "turn_id", "semester_key", "response")
+                      "http_status", "latency_ms", "turn_id", "semester_key", "response",
+                      "old_class_id", "program_id", "swap_target_class_id", "rollback_credits")
 
     def insert_attempt(self, a: dict) -> None:
         cols = [k for k in self.ATTEMPT_FIELDS if k in a]
@@ -455,7 +507,12 @@ class Store:
             raise ValueError(f"cột không hợp lệ: {bad}")
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = [(1 if v else 0) if k in BOOL_COLS else v for k, v in fields.items()]
-        self.execute(f"UPDATE attempts SET {cols} WHERE attempt_id=?", (*vals, attempt_id))
+        with self.tx() as c:
+            if fields.get("outcome") == "unconfirmed":
+                c.execute("UPDATE plan_items SET state='unconfirmed', stop_reason=?"
+                          " WHERE id=(SELECT item_id FROM attempts WHERE attempt_id=?) AND state!='unconfirmed'",
+                          ("Có lệnh ghi chưa rõ kết quả; mục bị khóa tới khi đối soát xong.", attempt_id))
+            c.execute(f"UPDATE attempts SET {cols} WHERE attempt_id=?", (*vals, attempt_id))
 
     def attempt(self, attempt_id: str) -> dict | None:
         return self.query_one("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,))

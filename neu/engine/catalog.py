@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from neu import adapter, schedule
 from neu.auth import AuthLocked, AuthRejected
 from neu.engine import ApiError, _num
-from neu.engine.budget import PRIO_CATALOG
+from neu.engine.budget import PRIO_CATALOG, PRIO_READBACK
 from neu.portal import PortalError, PortalSession
 
 log = logging.getLogger("neu.runtime")
@@ -16,74 +16,91 @@ log = logging.getLogger("neu.runtime")
 
 class CatalogMixin:
     def refresh_catalog(self) -> list[dict]:
-        session = self._require_session()
-        sem, program = self.semester(), self.program_id()
+        with self.lock:
+            session = self._require_session()
+            context = self.read_context()
+            sem = self.semester()
+        program, key = context[1:3]
         if not sem or not program:
             raise ApiError(409, "setup_incomplete", "Chọn chương trình học và học kỳ trước khi kéo danh mục.")
-        key = sem["semester_key"]
         with self._catalog_lock:
-            self._missing_reg_checked.clear()
+            with self.lock:
+                if context != self.read_context() or self._stopping.is_set():
+                    return self.catalog_types()
+                self._missing_reg_checked.clear()
             with ThreadPoolExecutor(max_workers=3, thread_name_prefix="catalog") as pool:
-                list(pool.map(lambda t: self._refresh_type(session, program, sem, t["code"]), adapter.CATALOG_TYPES))
-            self._sync_missing_registered_classes(session, program, key)
-        self._publish_plan()
-        return self.catalog_types(key)
+                list(pool.map(lambda t: self._refresh_type(context, sem, t["code"]), adapter.CATALOG_TYPES))
+            self._sync_missing_registered_classes(session, program, key, context)
+        with self.lock:
+            result = self.catalog_types()
+            if context == self.read_context():
+                self._publish_plan()
+                self.publish("catalog", {"catalog_types": result})
+            return result
 
-    def _sync_missing_registered_classes(self, session: PortalSession, program: str, key: str) -> None:
-        reg_rows = self.store.registered(key)
-        for r in reg_rows:
+    def _sync_missing_registered_classes(self, session: PortalSession, program: str, key: str, context: tuple) -> None:
+        for r in self.store.registered(key):
             cid_course = r.get("course_id")
-            if not cid_course or (key, cid_course) in self._missing_reg_checked:
-                continue
-            has_cls = self.store.query_one("SELECT 1 AS n FROM classes WHERE semester_key=? AND course_id=? LIMIT 1",
-                                           (key, cid_course))
-            if has_cls:
-                self._missing_reg_checked.add((key, cid_course))
-                continue
+            with self.lock:
+                if context != self.read_context() or self._stopping.is_set():
+                    return
+                if not cid_course or (key, cid_course) in self._missing_reg_checked:
+                    continue
+                has_cls = self.store.query_one("SELECT 1 AS n FROM classes WHERE semester_key=? AND course_id=? LIMIT 1",
+                                               (key, cid_course))
+                if has_cls:
+                    self._missing_reg_checked.add((key, cid_course))
+                    continue
             rtype = r.get("regist_type") or ""
             rows, _err = self.fetch_course_classes(session, program, rtype or adapter.DEFAULT_REGIST_TYPE, cid_course,
                                                    priority=PRIO_CATALOG, store_regist_type=rtype)
-            if rows is not None:
-                self._missing_reg_checked.add((key, cid_course))
-            if rows:
-                self.store.upsert_classes(key, rows)
-                for row in rows:
-                    self.raw[row["class_id"]] = row["raw"]
+            with self.lock:
+                if context != self.read_context() or self._stopping.is_set():
+                    return
+                if rows is not None:
+                    self._missing_reg_checked.add((key, cid_course))
+                if rows:
+                    self.store.upsert_classes(key, rows)
+                    for row in rows:
+                        self.raw.setdefault(row["class_id"], row["raw"])
 
     def refresh_catalog_background(self) -> None:
-        thread = self._catalog_thread
-        if thread is not None and thread.is_alive():
-            return
-
         def run() -> None:
             try:
                 self.refresh_catalog()
             except Exception as e:
-                log.warning("làm mới danh mục nền lỗi: %s", e)
+                log.warning("làm mới danh mục nền lỗi: %s", type(e).__name__)
 
-        self._catalog_thread = threading.Thread(target=run, name="catalog-refresh", daemon=True)
-        self._catalog_thread.start()
+        with self.lock:
+            thread = self._catalog_thread
+            if self._stopping.is_set() or (thread and thread.is_alive()):
+                return
+            self._catalog_thread = threading.Thread(target=run, name="catalog-refresh", daemon=True)
+            self._catalog_thread.start()
 
-    def _refresh_type(self, session: PortalSession, program: str, sem: dict, code: str) -> None:
-        key = sem["semester_key"]
+    def _refresh_type(self, context: tuple, sem: dict, code: str) -> None:
+        session, program, key, _generation = context
         source = f"catalog:{code}"
         body = {adapter.P1: program, adapter.P2: code, adapter.P3: sem["year_study"], adapter.P4: sem["term_id"],
                 adapter.P5: ""}
         try:
             r = session.read("POST", adapter.EP_CATALOG, json=body, priority=PRIO_CATALOG)
         except RuntimeError as e:
-            self.store.record_sync(source, ok=False, semester_key=key, error=str(e))
-            if isinstance(e, (AuthLocked, AuthRejected)):
-                self._on_runtime_auth_failure(e)
+            with self.lock:
+                if context == self.read_context() and not self._stopping.is_set():
+                    self.store.record_sync(source, ok=False, semester_key=key, error=f"đăng nhập lại lỗi: {type(e).__name__}")
+                    self._on_runtime_auth_failure(e)
             return
         if r.status != 200 or not r.json_ok or not isinstance(r.data, list):
-            self.store.record_sync(source, ok=False, http_status=r.status, semester_key=key,
-                                   error=f"HTTP {r.status} từ portal" + ("" if r.json_ok else " (không phải JSON)"))
+            with self.lock:
+                if context == self.read_context() and not self._stopping.is_set():
+                    self.store.record_sync(source, ok=False, http_status=r.status, semester_key=key,
+                                           error=f"HTTP {r.status} từ portal" + ("" if r.json_ok else " (không phải JSON)"))
             return
         courses = adapter.flatten_catalog(r.data, code)
         classes, failed, failed_ids = [], [], set()
         for c in courses:
-            if self._stopping.is_set():
+            if self._stopping.is_set() or context != self.read_context():
                 return
             rows, err = self.fetch_course_classes(session, program, code, c["study_unit"])
             if rows is None:
@@ -91,13 +108,16 @@ class CatalogMixin:
                 failed_ids.add(c["study_unit"])
                 continue
             classes.extend(rows)
-        self.store.replace_catalog_type(key, code, [{
-            "course_id": c["study_unit"], "name": c["name"], "credits": _num(c["credits"]),
-            "group_path": c["group_path"], "is_elective": c["is_elective"]} for c in courses], classes,
-            keep_course_ids=failed_ids)
-        error = f"Đọc lớp lỗi ở {len(failed)} môn ({'; '.join(failed)[:200]})" if failed else None
-        self.store.record_sync(source, ok=not failed, http_status=200, row_count=len(courses), semester_key=key,
-                               error=error)
+        with self.lock:
+            if self._stopping.is_set() or context != self.read_context():
+                return
+            self.store.replace_catalog_type(key, code, [{
+                "course_id": c["study_unit"], "name": c["name"], "credits": _num(c["credits"]),
+                "group_path": c["group_path"], "is_elective": c["is_elective"]} for c in courses], classes,
+                keep_course_ids=failed_ids)
+            error = f"Đọc lớp lỗi ở {len(failed)} môn ({'; '.join(failed)[:200]})" if failed else None
+            self.store.record_sync(source, ok=not failed, http_status=200, row_count=len(courses), semester_key=key,
+                                   error=error)
 
     def fetch_course_classes(self, session: PortalSession, program: str, regist_type: str, course_id: str,
                              priority: int = PRIO_CATALOG, store_regist_type: str | None = None):
@@ -174,12 +194,32 @@ class CatalogMixin:
             "slots": row.get("slots") or [],
         }
 
-    def classes_view(self) -> list[dict]:
-        key = self.semester_key()
+    def classes_view(self, course_id: str | None = None, include_hidden: bool = False) -> list[dict]:
+        context = self.read_context()
+        session, program, key, _ = context
         if not key:
             return []
-        reg = {r["class_id"] for r in self.store.registered(key)}
-        return [self.class_view(r, reg) for r in self.store.classes(key)]
+        registered = self.store.registered(key)
+        reg = {r["class_id"] for r in registered}
+        if include_hidden and course_id:
+            rows = self.store.classes_for_course(key, course_id)
+            registered_course = any(r["course_id"] == course_id for r in registered)
+            has_sibling = any(r["class_id"] not in reg for r in rows)
+            if registered_course and not has_sibling and session and program:
+                fetched, _ = self.fetch_course_classes(session, program, adapter.DEFAULT_REGIST_TYPE, course_id,
+                                                       priority=PRIO_READBACK, store_regist_type="")
+                with self.lock:
+                    if context != self.read_context():
+                        return []
+                    if fetched is None:
+                        raise ApiError(502, "portal_unreachable", "Không tải được các lớp cùng môn từ portal.")
+                    self.store.upsert_classes(key, [r for r in fetched if r["course_id"] == course_id])
+                    rows = self.store.classes_for_course(key, course_id)
+        else:
+            rows = self.store.classes(key)
+            if course_id:
+                rows = [r for r in rows if r["course_id"] == course_id]
+        return [self.class_view(r, reg) for r in rows]
 
     def find_class(self, class_id: str, regist_type: str | None = None) -> dict | None:
         key = self.semester_key()
@@ -194,8 +234,8 @@ class CatalogMixin:
             " WHERE p.semester_key=? AND o.class_id=? LIMIT 1", (key, class_id))
         return row["regist_type"] if row else None
 
-    def _option_credits(self, class_id: str, course_id: str | None = None) -> float | None:
-        key = self.semester_key()
+    def _option_credits(self, class_id: str, course_id: str | None = None, *, semester_key: str | None = None) -> float | None:
+        key = semester_key or self.semester_key()
         if not key:
             return None
         row = self.store.query_one(
@@ -258,8 +298,9 @@ class CatalogMixin:
             if r.get("credits") is not None:
                 view["credits"] = _num(r.get("credits"))
             view["regist_type"] = r.get("regist_type") or (cls.get("regist_type") or None if cls else None)
-            if cls is None:
-                view["is_parent_child"] = adapter.is_parent_or_child(raw)
+            view["is_parent_child"] = view["is_parent_child"] or adapter.is_parent_or_child(raw)
+            view["can_delete"] = adapter.row_allows(raw, adapter.F_ROW_DELETE)
+            view["can_transfer"] = adapter.row_allows(raw, adapter.F_ROW_TRANSFER)
             out.append(view)
         return out
 
@@ -295,6 +336,10 @@ class CatalogMixin:
         return {o["class_id"] for it in self._active_items() for o in it["options"]}
 
     def apply_seat_round(self, results, due, *, ts: float, publish: bool = True) -> list[dict]:
+        with self.lock:
+            return self._apply_seat_round(results, due, ts=ts, publish=publish)
+
+    def _apply_seat_round(self, results, due, *, ts: float, publish: bool) -> list[dict]:
         key = self.semester_key()
         batch, changed_rows, openings = [], [], []
         plan_ids = self.plan_class_ids()
@@ -304,6 +349,10 @@ class CatalogMixin:
             for row in rows:
                 cid = row["class_id"]
                 prev = self.seats.get(cid)
+                if prev is not None and ts < prev["updated_at"]:
+                    continue
+                if prev is not None and (prev["empty"], prev["current"]) != (row["empty"], row["current"]):
+                    self.full_marks.pop(cid, None)
                 self.seats[cid] = {"empty": row["empty"], "current": row["current"], "max": row["max"], "updated_at": ts}
                 self.raw[cid] = row["raw"]
                 batch.append({"class_id": cid, "regist_type": rtype, "empty": row["empty"],
@@ -320,9 +369,9 @@ class CatalogMixin:
             self.store.upsert_classes(key, changed_rows)
         if publish:
             self.publish_seat_batch(batch, ts=ts)
+        self.on_seats(openings)
         for row in openings:
             self.notifier.notify("seat_open", f"Có ghế: {row['class_id']}", f"Còn {row['empty']}/{row['max']} chỗ.")
-        self.on_seats(openings)
         return batch
 
     def publish_seat_batch(self, batch: list[dict], ts: float | None = None) -> None:
@@ -334,10 +383,8 @@ class CatalogMixin:
     def on_seats(self, openings: list[dict]) -> None:
         self.decider.kick()
 
-    def apply_registered(self, snap) -> None:
-        key = self.semester_key()
-        if not key:
-            return
+    def apply_registered(self, snap) -> tuple[set[str], bool]:
+        key = snap.context[2]
         before = self.registered_ids()
         self.store.replace_registered(key, snap.rows)
         after = snap.ids
@@ -363,15 +410,32 @@ class CatalogMixin:
                                            state="done" if rank == 0 else "held")
                     changed_items = True
         self._expected_removals &= after | set()
-        if before != after or changed_items:
-            self._emit_plan()
-        if self.session and self.program_id():
+        return before, changed_items
+
+    def finish_registered(self, snap, before: set[str], changed_items: bool) -> None:
+        with self.lock:
+            if self.registered_sync.last is not snap or snap.context != self.registered_context():
+                return
+            if before != snap.ids or changed_items:
+                self._emit_plan()
+            self.publish("registered", {"registered": self.registered_view(), "registered_sync": self.registered_sync_view()})
+            self.on_registered_changed(before, snap.ids)
+            self._sync_missing_registered_background(self.session, snap.context[1], snap.context[2])
+
+    def _sync_missing_registered_background(self, session: PortalSession, program: str, key: str) -> None:
+        context = self.read_context()
+        if self._stopping.is_set() or (self._missing_reg_thread and self._missing_reg_thread.is_alive()):
+            return
+
+        def run() -> None:
             try:
-                self._sync_missing_registered_classes(self.session, self.program_id(), key)
+                with self._catalog_lock:
+                    self._sync_missing_registered_classes(session, program, key, context)
             except Exception as e:
-                log.warning("đọc lớp theo StudyUnitID lỗi: %s", e)
-        self.publish("registered", {"registered": self.registered_view(), "registered_sync": self.registered_sync_view()})
-        self.on_registered_changed(before, after)
+                log.warning("đọc lớp theo StudyUnitID lỗi: %s", type(e).__name__)
+
+        self._missing_reg_thread = threading.Thread(target=run, name="catalog-missing", daemon=True)
+        self._missing_reg_thread.start()
 
     def on_registered_changed(self, before: set[str], after: set[str]) -> None:
         if before != after:

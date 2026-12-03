@@ -41,12 +41,18 @@ class WatchLoop:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
-        self._thread.join(5)
+        self._thread.join()
         self._pool.shutdown(wait=True, cancel_futures=True)
 
     def wake(self) -> None:
         with self._lock:
             self._next_due.clear()
+        self._wake.set()
+
+    def reset_context(self) -> None:
+        with self._lock:
+            for cache in (self._pending, self.last_read, self._next_due, self._gaps, self._last_start):
+                cache.clear()
         self._wake.set()
 
     def _run(self) -> None:
@@ -98,33 +104,38 @@ class WatchLoop:
         return max(0.01, min(wait, self.target_interval - (now - self._last_flush)))
 
     def _flush(self, now: float) -> None:
-        with self._lock:
-            batch, self._pending = list(self._pending.values()), {}
-            self._last_flush = now
-        self.rounds += 1
-        self.rt.publish_seat_batch(batch)
+        with self.rt.lock:
+            with self._lock:
+                batch, self._pending = list(self._pending.values()), {}
+                self._last_flush = now
+            self.rounds += 1
+            self.rt.publish_seat_batch(batch)
 
     def _fetch(self, target, gate_open: bool) -> None:
         course_id, rtype = target
         rt = self.rt
         started = time.monotonic()
         try:
-            session, program = rt.session, rt.program_id()
+            context = rt.read_context()
+            session, program = context[:2]
             if session is None or not program:
                 return
-            rows, err = rt.fetch_course_classes(session, program, rtype, course_id, priority=PRIO_WATCH)
             ts = time.time()
-            if rows is not None:
-                self.last_read[target] = ts
-                rows_view = rt.apply_seat_round([(rows, err)], [target], ts=ts, publish=False)
+            rows, err = rt.fetch_course_classes(session, program, rtype, course_id, priority=PRIO_WATCH)
+            with rt.lock:
+                if context != rt.read_context() or self._stop.is_set():
+                    return
+                if rows is not None:
+                    self.last_read[target] = time.time()
+                    rows_view = rt.apply_seat_round([(rows, err)], [target], ts=ts, publish=False)
+                    with self._lock:
+                        for row in rows_view:
+                            self._pending[row["class_id"]] = row
                 with self._lock:
-                    for row in rows_view:
-                        self._pending[row["class_id"]] = row
-            with self._lock:
-                prev = self._last_start.get(target)
-                if gate_open and prev is not None:
-                    self._gaps[target] = started - prev
-                self._last_start[target] = started
+                    prev = self._last_start.get(target)
+                    if gate_open and prev is not None:
+                        self._gaps[target] = started - prev
+                    self._last_start[target] = started
         except Exception:
             log.exception("đọc lớp %s lỗi", course_id)
         finally:

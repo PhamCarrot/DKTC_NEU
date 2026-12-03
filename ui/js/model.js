@@ -142,6 +142,22 @@ export function validateCreditSchedule(round1At, round2At) {
 export const h = escHtml;
 export { formatTimeMs };
 
+export function canResolvePlanItem(item, gate) {
+  if (item.state !== "unconfirmed" || item.requires_attempt_resolution) return false;
+  if (!gate) return !!item.can_resolve_unconfirmed;
+  if (gate.status !== "open") return true;
+  if (item.pending_unconfirmed_turns != null) {
+    return !item.pending_unconfirmed_turns.some((turn) => String(turn) === String(gate.turn_id));
+  }
+  const origin = item.last_attempt?.turn_id;
+  return item.can_resolve_unconfirmed ?? (!!origin && !!gate.turn_id && String(origin) !== String(gate.turn_id));
+}
+
+export function attemptResolutionButtons(id) {
+  const button = (resolution, label) => `<button type="button" class="btn xs" data-act="resolve-attempt" data-id="${h(id)}" data-resolution="${resolution}">${label}</button>`;
+  return button("applied", "Đã kiểm: có hiệu lực") + button("not_applied", "Đã kiểm: không hiệu lực");
+}
+
 export function fmtNum(n, digits = 1) {
   if (n == null || Number.isNaN(Number(n))) return "?";
   return Number(n).toLocaleString("vi-VN", { minimumFractionDigits: 0, maximumFractionDigits: digits });
@@ -229,11 +245,11 @@ export function ageText(ts, staleAfter) {
  * The app's ticker fills text, `stale` and `hidden` from the store right after every patch and each second.
  * `hideFresh` keeps dense rows quiet until a sample is actually old.
  */
-export function ageSpan(ts, staleAfter, { hideFresh = false, prefix = "", cid = null, latest = false } = {}) {
+export function ageSpan(ts, staleBase, { hideFresh = false, prefix = "", cid = null, latest = false, quota = false, watched = false } = {}) {
   const attrs = [
     `class="age"`,
-    cid ? `data-cid="${h(cid)}"` : latest ? "data-latest" : `data-age-ts="${ts ?? ""}"`,
-    `data-stale-after="${staleAfter ?? ""}"`,
+    cid ? `data-cid="${h(cid)}"` : quota ? "data-quota" : latest ? "data-latest" : `data-age-ts="${h(ts ?? "")}"`,
+    watched ? "data-watched" : `data-stale-base="${h(staleBase ?? "")}"`,
     hideFresh ? "data-hide-fresh hidden" : "",
     prefix ? `data-prefix="${h(prefix)}"` : "",
   ].filter(Boolean);
@@ -271,7 +287,7 @@ export function gateMeta(g) {
       return { tone: "danger", text: `Lệch học kỳ · cổng ${g.term_id}` };
     case "turn_changed": {
       const d = g.change_details || {};
-      return { tone: "danger", text: `Đổi đợt ${d.previous_turn_id ?? "?"}→${d.observed_turn_id ?? g.turn_id}` };
+      return { tone: "danger", text: `Đổi đợt ${d.from_turn ?? d.previous_turn_id ?? "?"}→${d.to_turn ?? d.observed_turn_id ?? g.turn_id}` };
     }
     default:
       return { tone: "neutral", text: `Cổng: ${g.status}` };
@@ -341,7 +357,11 @@ export function buildModel(store) {
   const ui = store.ui;
   const classById = new Map(store.classes.map((c) => [c.class_id, c]));
   const registered = s.registered || [];
-  for (const rc of registered) if (!classById.has(rc.class_id)) classById.set(rc.class_id, rc);
+  for (const rc of registered) {
+    const cls = classById.get(rc.class_id);
+    classById.set(rc.class_id, cls ? { ...cls, can_delete: rc.can_delete, can_transfer: rc.can_transfer,
+      is_parent_child: cls.is_parent_child || rc.is_parent_child } : rc);
+  }
   const regSet = new Set(registered.map((c) => c.class_id));
   const plan = s.plan || [];
   const optIndex = new Map();
@@ -351,22 +371,26 @@ export function buildModel(store) {
   const hl = s.health || {};
   const live = hl.status === "watching" || hl.status === "throttled";
   const interval = live ? hl.actual_interval_s || hl.target_interval_s || 1 : 30;
-  const staleWatched = live ? Math.max(2 * interval, 2) + 0.5 : 2 * 30 + 5;
 
   const inFlightCourses = new Set(store.attempts.filter((a) => a.outcome == null).map((a) => a.course_id));
 
   const gateReason = gateBlockReason(s);
   const botReason = botBlockReason(s, store.conn);
   const caps = s.capabilities || {};
-  const register = !caps.register_enabled
-    ? { ok: false, reason: "Đăng ký đang bị tắt ở server." }
-    : { ok: !gateReason && !botReason, reason: gateReason || botReason };
-  const drop = !caps.drop_enabled
-    ? { ok: false, locked: true, reason: caps.lock_reason }
-    : { ok: !gateReason && !botReason, reason: gateReason || botReason };
-  const transfer = !caps.transfer_enabled
-    ? { ok: false, locked: true, reason: caps.lock_reason }
-    : { ok: !gateReason && !botReason, reason: gateReason || botReason };
+  const readOnly = !!caps.read_only;
+  const readOnlyReason = caps.lock_reason || "Chế độ chỉ đọc (--read-only): app không gửi lệnh ghi.";
+  const permission = (enabled, denial, codeLock = false) => {
+    const reason = readOnly ? readOnlyReason : !enabled ? denial : gateReason || botReason || denial;
+    return { ok: !reason, locked: !readOnly && !enabled && codeLock, reason };
+  };
+  const g = s.gate;
+  const off = (v) => v === false || v === 0;
+  const register = permission(caps.register_enabled, !caps.register_enabled ? "Đăng ký đang bị tắt ở server."
+    : g?.allow?.regist === false ? "Đợt hiện tại tắt quyền đăng ký." : null);
+  const drop = permission(caps.drop_enabled, !caps.drop_enabled ? caps.lock_reason || "Hủy lớp đang bị khóa."
+    : g?.allow?.remove === false || off(g?.is_delete) ? "Đợt hiện tại tắt quyền hủy lớp (IsDelete=false)." : null, true);
+  const transfer = permission(caps.transfer_enabled, !caps.transfer_enabled ? caps.lock_reason || "Chuyển nhóm đang bị khóa."
+    : g?.allow?.transfer === false || off(g?.is_transfer) ? "Đợt hiện tại tắt quyền chuyển nhóm (IsTranfer=false)." : null, true);
 
   const m = {
     s,
@@ -381,13 +405,11 @@ export function buildModel(store) {
     live,
     interval,
     creditView: buildCreditView(s),
+    readOnly,
     write: { register, drop, transfer },
     upgradeLocked: caps.auto_upgrade_enabled === false || !caps.drop_enabled || !caps.transfer_enabled,
     destructiveAllLocked: !caps.drop_enabled && !caps.transfer_enabled,
     inFlightCourses,
-    staleAfter(cls) {
-      return cls && watched.has(cls.class_id) ? staleWatched : null;
-    },
     itemOf(classId) {
       return optIndex.get(classId) || null;
     },
@@ -408,11 +430,51 @@ export function classWriteBlock(m, cls) {
   return null;
 }
 
+export const PARENT_CHILD_REASON = "Lớp thuộc nhóm cha–con thực hành/bài tập. Thao tác trực tiếp trên portal.";
+
+function structuralWriteBlock(m, cls) {
+  return classWriteBlock(m, cls) || (cls.is_parent_child ? PARENT_CHILD_REASON : null);
+}
+
+export function registerBlock(m, cls) {
+  return m.write.register.reason || structuralWriteBlock(m, cls);
+}
+
+function registeredWriteBlock(m, cls, permission, rowAllowed, flag, action) {
+  return permission.reason || structuralWriteBlock(m, cls)
+    || (rowAllowed === false ? `Portal tắt quyền ${action} của lớp này (${flag}=false).` : null);
+}
+
+export function dropBlock(m, cls) {
+  return registeredWriteBlock(m, cls, m.write.drop, cls.can_delete, "IsDelete", "hủy");
+}
+
+export function swapBlock(m, from, to = null) {
+  const transfer = registeredWriteBlock(m, from, m.write.transfer, from.can_transfer, "IsTranfer", "chuyển nhóm");
+  const cross = dropBlock(m, from) || m.write.register.reason;
+  if (!to) return transfer && cross ? [...new Set([transfer, cross])].join(" ") : null;
+  const direction = from.course_id === to.course_id ? transfer : cross;
+  return direction || structuralWriteBlock(m, to)
+    || (m.regSet.has(to.class_id) ? "Lớp đích đã được đăng ký." : null);
+}
+
+export function swapNeedsWarning(m, from, to) {
+  if (!to || from.course_id !== to.course_id) return false;
+  if (!to.parse_ok) return true;
+  if (!to.slots?.length) return false;
+  return m.registered.some((row) => row.class_id !== from.class_id && row.class_id !== to.class_id
+    && (!row.parse_ok || classesOverlap(to, row).overlap));
+}
+
+export function swapTarget(m, md) {
+  return m.classById.get(md.toId) || md.extraClasses.find((c) => c.class_id === md.toId);
+}
+
 /**
  * Conflicts of `cls` against registered classes and other items' primaries.
  * Unreadable schedules are never reported as "no conflict" (invariant 12).
  */
-export function classConflicts(m, cls, { itemId } = {}) {
+export function classConflicts(m, cls, { itemId, excludeClassId } = {}) {
   const out = [];
   if (!cls) return out;
   const ownItemId = itemId ?? m.itemOf(cls.class_id)?.item.id ?? null;
@@ -424,7 +486,7 @@ export function classConflicts(m, cls, { itemId } = {}) {
     }
   }
   for (const rc of m.registered) {
-    if (rc.class_id === cls.class_id) continue;
+    if (rc.class_id === cls.class_id || rc.class_id === excludeClassId) continue;
     const rref = m.itemOf(rc.class_id);
     if (ownItemId && rref?.item.id === ownItemId) continue;
     if (rc.course_id === cls.course_id) {
@@ -439,6 +501,8 @@ export function classConflicts(m, cls, { itemId } = {}) {
     const ov = classesOverlap(cls, rc);
     if (ov.overlap) {
       out.push({ tone: "danger", kind: "vs_registered", weeks: ov.weeks, label: `Trùng lớp đã ĐK ${rc.course_name} (${shortCid(rc.class_id)}) ${formatWeeksCompact(ov.weeks)}` });
+    } else if (ov.uncertain) {
+      out.push({ tone: "warn", kind: "uncertain_time", label: `Chưa kiểm được giờ GDTC với ${rc.course_name ?? rc.class_id}` });
     }
   }
   for (const it of m.plan) {
@@ -450,6 +514,8 @@ export function classConflicts(m, cls, { itemId } = {}) {
     const ov = classesOverlap(cls, pc);
     if (ov.overlap) {
       out.push({ tone: "warn", kind: "vs_primary", weeks: ov.weeks, label: `Trùng lớp chính #${it.position + 1} ${pc.course_name} ${formatWeeksCompact(ov.weeks)}` });
+    } else if (ov.uncertain) {
+      out.push({ tone: "warn", kind: "uncertain_time", label: `Chưa kiểm được giờ GDTC với mục #${it.position + 1}` });
     }
   }
   return out;
@@ -461,6 +527,7 @@ export const BLOCKING_CONFLICT_KINDS = new Set([
   "vs_primary",
   "unparsed",
   "unparsed_other",
+  "uncertain_time",
 ]);
 
 export function isConflictFree(m, cls, opts = {}) {

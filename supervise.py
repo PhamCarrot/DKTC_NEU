@@ -5,6 +5,8 @@ import sys
 import time
 from pathlib import Path
 
+from app import EXIT_ALREADY_RUNNING
+
 ROOT = Path(__file__).parent
 CHILD_CMD = [sys.executable, "app.py"]
 
@@ -19,6 +21,13 @@ def log(msg: str) -> None:
 
 
 def main() -> None:
+    try:
+        _supervise()
+    except KeyboardInterrupt:
+        log("Ctrl+C — exiting")
+
+
+def _supervise() -> None:
     restarts: list[float] = []
     attempt = 0
     while True:
@@ -33,12 +42,14 @@ def main() -> None:
         try:
             rc = proc.wait()
         except KeyboardInterrupt:
-            log("Ctrl+C — terminating monitor and exiting for real")
+            log("Ctrl+C — waiting for the monitor to shut down")
             try:
-                proc.terminate()
                 proc.wait(timeout=10)
-            except Exception:
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 proc.kill()
+                proc.wait()
+            return
+        if rc in (0, 2, EXIT_ALREADY_RUNNING):
             return
         now = time.time()
         restarts = [t for t in restarts if now - t < RAPID_WINDOW]
@@ -51,11 +62,7 @@ def main() -> None:
         else:
             log(f"app.py exited (rc={rc}) — restarting in {RESTART_DELAY}s "
                 f"({len(restarts)}/{MAX_RAPID} rapid restarts)")
-            try:
-                time.sleep(RESTART_DELAY)
-            except KeyboardInterrupt:
-                log("Ctrl+C during restart wait — exiting")
-                return
+            time.sleep(RESTART_DELAY)
 
 
 if __name__ == "__main__":

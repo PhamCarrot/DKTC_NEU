@@ -84,21 +84,19 @@ def quarantine_corrupt_file(path: Path | str, quarantine_dir: Path | str | None 
 
 def load_alerts(path: Path | str | None = None) -> list[dict]:
     path = Path(path) if path is not None else Path(ALERTS_STATE)
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(read_text_retry(path))
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
-        log.error("ALERT STATE CORRUPT/UNREADABLE: %s — %s", path, e)
+    with _ALERT_LOCK:
         try:
-            backup = quarantine_corrupt_file(path)
-            log.error("corrupt alert state quarantined at %s", backup)
-        except Exception as qe:
-            log.error("failed to quarantine corrupt alert state %s: %s", path, qe)
-        return []
-    if not isinstance(data, list):
-        return []
-    return [a for a in data if isinstance(a, dict)]
+            data = json.loads(read_text_retry(path))
+            if not isinstance(data, list) or any(not isinstance(a, dict) or not isinstance(a.get("id"), str)
+                                                 or not isinstance(a.get("details", {}), dict) for a in data):
+                raise ValueError("invalid alert state")
+            return data
+        except FileNotFoundError:
+            return []
+        except (ValueError, UnicodeDecodeError):
+            log.error("Alert state failed validation")
+            quarantine_corrupt_file(path)
+            return []
 
 
 def _trim_alerts(alerts: list[dict]) -> list[dict]:

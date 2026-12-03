@@ -6,12 +6,10 @@ from datetime import datetime, timedelta, timezone
 
 from neu import adapter, schedule
 from neu.engine import ApiError, _num
+from neu.engine.settings import SettingsMixin
 from neu.store import new_id
 
 log = logging.getLogger("neu.runtime")
-
-TELEGRAM_TOKEN_KEY = "telegram-bot-token"
-DISCORD_WEBHOOK_KEY = "discord-webhook-url"
 
 DEFAULT_SETTINGS = {
     "auto_register_enabled": False,
@@ -24,32 +22,27 @@ DEFAULT_SETTINGS = {
     "telegram_chat_id": None,
     "discord_enabled": True,
 }
-SETTING_RULES = {
-    "auto_register_enabled": ("bool", None),
-    "max_req_per_sec": ("int", (1, 10)),
-    "gate_concurrency": ("int", (1, 6)),
-    "precheck_auto": ("bool", None),
-    "sound_enabled": ("bool", None),
-    "browser_notify_enabled": ("bool", None),
-    "telegram_enabled": ("bool", None),
-    "discord_enabled": ("bool", None),
-}
 VN_TZ = timezone(timedelta(hours=7))
 
 
 def _parse_vn_datetime(value) -> tuple[str, float] | None:
-    text = str(value or "").strip()
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
     for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"):
         try:
-            dt = datetime.strptime(text, fmt).replace(tzinfo=VN_TZ)
+            dt = datetime.strptime(text, fmt).replace(tzinfo=VN_TZ, second=0, microsecond=0)
             return dt.strftime("%Y-%m-%dT%H:%M"), dt.timestamp()
         except ValueError:
             pass
     return None
 
 
-class PlannerMixin:
+class PlannerMixin(SettingsMixin):
     def credits_used(self) -> float | None:
+        snap = self.registered_sync.last
+        if self.gate.turn_id() and (snap is None or not snap.valid or snap.context != self.registered_context()):
+            return None
         rs = self.registered_sync_view()
         if not rs["valid"]:
             return None
@@ -188,6 +181,18 @@ class PlannerMixin:
 
         reg_rows = self.store.registered(key)
         last = self._last_attempts([it["id"] for it in items])
+        gate = self.gate_state()
+        program_id = self.program_id()
+        pending: dict[str, set[str]] = {}
+        legacy_pending = set()
+        for a in self.reconciler.pending():
+            item_id = a["item_id"]
+            if not item_id:
+                continue
+            if not a.get("program_id"):
+                legacy_pending.add(item_id)
+            elif a["turn_id"] and self.attempt_in_context(a, program_id, key):
+                pending.setdefault(item_id, set()).add(str(a["turn_id"]))
         out = []
         for i, it in enumerate(items):
             options = []
@@ -199,11 +204,16 @@ class PlannerMixin:
                                 "course_name": cname, "regist_type": o["regist_type"],
                                 "credits": cr, "stopped_reason": o["stopped_reason"],
                                 "conflicts": self._conflicts(i, it, o, c, items, cls, reg_rows)})
+            pending_turns = sorted(pending.get(it["id"], ()))
             out.append({"id": it["id"], "semester_key": it["semester_key"], "position": i, "mode": it["mode"],
                         "upgrade_same": it["upgrade_same"], "upgrade_cross": it["upgrade_cross"],
                         "state": it["state"], "stop_reason": it["stop_reason"],
                         "held_class_id": it["held_class_id"], "held_rank": it["held_rank"],
-                        "options": options, "last_attempt": last.get(it["id"])})
+                        "options": options, "last_attempt": last.get(it["id"]),
+                        "pending_unconfirmed_turns": pending_turns,
+                        "requires_attempt_resolution": it["id"] in legacy_pending,
+                        "can_resolve_unconfirmed": it["state"] == "unconfirmed" and it["id"] not in legacy_pending and
+                        (gate["status"] != "open" or str(gate["turn_id"]) not in pending_turns)})
         return out
 
     def _last_attempts(self, item_ids: list[str]) -> dict:
@@ -211,12 +221,12 @@ class PlannerMixin:
             return {}
         marks = ",".join("?" * len(item_ids))
         rows = self.store.query(
-            f"SELECT attempt_id, item_id, action, class_id, outcome, reason, fired_at, intent_at FROM attempts"
+            f"SELECT attempt_id, item_id, action, class_id, outcome, reason, fired_at, intent_at, turn_id FROM attempts"
             f" WHERE item_id IN ({marks}) ORDER BY intent_at DESC", tuple(item_ids))
         out = {}
         for r in rows:
             if r["item_id"] not in out:
-                out[r["item_id"]] = {k: r[k] for k in ("attempt_id", "action", "class_id", "outcome", "reason", "fired_at")}
+                out[r["item_id"]] = {k: r[k] for k in ("attempt_id", "action", "class_id", "outcome", "reason", "fired_at", "turn_id")}
         return out
 
     def _conflicts(self, i, item, opt, c, items, cls, reg_rows) -> list[dict]:
@@ -264,8 +274,12 @@ class PlannerMixin:
             self.publish("credits", self.credits_view())
 
     def _option(self, ref: dict, prev_map: dict | None = None) -> dict:
-        class_id = str((ref or {}).get("class_id") or "").strip()
-        rtype = (ref or {}).get("regist_type")
+        if not isinstance(ref, dict) or not isinstance(ref.get("class_id"), str):
+            raise ApiError(400, "invalid_body", "Lựa chọn lớp cần mã lớp dạng chuỗi.")
+        class_id = ref["class_id"].strip()
+        rtype = ref.get("regist_type")
+        if rtype is not None and not isinstance(rtype, str):
+            raise ApiError(400, "invalid_body", "regist_type phải là chuỗi.")
         c = self.find_class(class_id, rtype) if class_id else None
         if not c and prev_map and class_id in prev_map:
             old = prev_map[class_id]
@@ -283,23 +297,41 @@ class PlannerMixin:
             log.error("backup sau khi đổi kế hoạch lỗi: %s", e)
         self._emit_plan()
 
+    @staticmethod
+    def _backups(value) -> list:
+        if not isinstance(value, list) or len(value) > 50:
+            raise ApiError(400, "invalid_body", "backups phải là danh sách tối đa 50 lớp.")
+        return value
+
+    @staticmethod
+    def _plan_flags(body: dict) -> dict:
+        flags = {}
+        if "mode" in body:
+            if body["mode"] not in ("auto", "notify"):
+                raise ApiError(400, "invalid_mode", "Chế độ phải là auto hoặc notify.")
+            flags["mode"] = body["mode"]
+        for key in ("upgrade_same", "upgrade_cross"):
+            if key in body:
+                if not isinstance(body[key], bool):
+                    raise ApiError(400, "invalid_body", f"{key} phải là true/false.")
+                flags[key] = body[key]
+        return flags
+
     def add_item(self, body: dict) -> dict:
         key = self.semester_key()
         if not key:
             raise ApiError(409, "setup_incomplete", "Chọn học kỳ trước khi soạn lịch.")
-        refs = [{"class_id": body.get("class_id"), "regist_type": body.get("regist_type")}] + list(body.get("backups") or [])
+        flags = self._plan_flags(body)
+        refs = [{"class_id": body.get("class_id"), "regist_type": body.get("regist_type")}] + self._backups(body.get("backups", []))
         options = [self._option(r) for r in refs]
-        self._check_unique(options, None)
-        mode = body.get("mode", "auto")
-        if mode not in ("auto", "notify"):
-            raise ApiError(400, "invalid_mode", "Chế độ phải là auto hoặc notify.")
         with self.lock:
+            self._check_unique(options, None)
             items = self._active_items()
+            if len(items) >= 500:
+                raise ApiError(400, "invalid_body", "Kế hoạch có tối đa 500 mục mỗi học kỳ.")
             reg = self.registered_ids()
             held = next((i for i, o in enumerate(options) if o["class_id"] in reg), None)
-            item = {"id": new_id("item"), "semester_key": key, "position": len(items), "mode": mode,
-                    "upgrade_same": bool(body.get("upgrade_same", True)),
-                    "upgrade_cross": bool(body.get("upgrade_cross", True)),
+            item = {"id": new_id("item"), "semester_key": key, "position": len(items), **flags,
                     "state": "waiting" if held is None else ("done" if held == 0 else "held"),
                     "held_class_id": options[held]["class_id"] if held is not None else None, "held_rank": held}
             self.store.insert_plan_item(item, options)
@@ -324,19 +356,17 @@ class PlannerMixin:
         return it
 
     def item_locked(self, item_id: str) -> bool:
-        return self.locks.busy_item(item_id)
+        return self.locks.busy_item(item_id) or item_id in self.decider.inflight_items()
 
     def patch_item(self, item_id: str, patch: dict) -> dict:
+        flags = self._plan_flags(patch)
         with self.lock:
             it = self._get_item(item_id)
             if "primary" in patch or "backups" in patch:
                 if it["state"] == "unconfirmed" or self.item_locked(item_id):
                     raise ApiError(409, "item_locked", "Mục đang chờ đối soát, chưa sửa được lớp.")
-                primary = patch.get("primary") or {"class_id": it["options"][0]["class_id"],
-                                                   "regist_type": it["options"][0]["regist_type"]}
-                backups = patch.get("backups")
-                if backups is None:
-                    backups = [{"class_id": o["class_id"], "regist_type": o["regist_type"]} for o in it["options"][1:]]
+                primary = patch.get("primary", it["options"][0])
+                backups = self._backups(patch["backups"]) if "backups" in patch else it["options"][1:]
                 prev = {o["class_id"]: o for o in it["options"]}
                 options = [self._option(r, prev) for r in [primary, *backups]]
                 self._check_unique(options, item_id)
@@ -356,14 +386,6 @@ class PlannerMixin:
                     if it["state"] in ("held", "done"):
                         fields["state"] = "done" if rank == 0 else "held"
                     self.store.update_item(item_id, **fields)
-            flags = {}
-            if "mode" in patch:
-                if patch["mode"] not in ("auto", "notify"):
-                    raise ApiError(400, "invalid_mode", "Chế độ phải là auto hoặc notify.")
-                flags["mode"] = patch["mode"]
-            for k in ("upgrade_same", "upgrade_cross"):
-                if k in patch:
-                    flags[k] = bool(patch[k])
             if flags:
                 self.store.update_item(item_id, **flags)
         self._plan_changed()
@@ -400,6 +422,8 @@ class PlannerMixin:
         return self.item_view(item_id)
 
     def reorder(self, item_ids: list[str]) -> None:
+        if not isinstance(item_ids, list) or len(item_ids) > 500 or not all(isinstance(i, str) for i in item_ids):
+            raise ApiError(400, "invalid_order", "item_ids phải là danh sách tối đa 500 mã mục.")
         with self.lock:
             current = [x["id"] for x in self._active_items()]
             if sorted(current) != sorted(item_ids or []):
@@ -411,71 +435,3 @@ class PlannerMixin:
         key = self.semester_key()
         rows = self.store.query("SELECT semester_key, COUNT(*) AS n FROM plan_items GROUP BY semester_key")
         return [{"semester_key": r["semester_key"], "item_count": r["n"]} for r in rows if r["semester_key"] != key]
-
-    def settings_view(self) -> dict:
-        def has(key):
-            try:
-                return bool(self.secrets.get(key))
-            except Exception:
-                return False
-        chat = self.setting("telegram_chat_id")
-        return {
-            "auto_register_enabled": bool(self.setting("auto_register_enabled")),
-            "max_req_per_sec": int(self.setting("max_req_per_sec")),
-            "gate_concurrency": int(self.setting("gate_concurrency")),
-            "precheck_auto": bool(self.setting("precheck_auto")),
-            "sound_enabled": bool(self.setting("sound_enabled")),
-            "browser_notify_enabled": bool(self.setting("browser_notify_enabled")),
-            "telegram": {"enabled": bool(self.setting("telegram_enabled")) and has(TELEGRAM_TOKEN_KEY),
-                         "configured": has(TELEGRAM_TOKEN_KEY),
-                         "chat_id_masked": ("***" + str(chat)[-4:]) if chat else None},
-            "discord": {"enabled": bool(self.setting("discord_enabled")) and has(DISCORD_WEBHOOK_KEY),
-                        "configured": has(DISCORD_WEBHOOK_KEY)},
-        }
-
-    def patch_settings(self, patch: dict) -> dict:
-        if not isinstance(patch, dict) or not patch:
-            raise ApiError(400, "invalid_setting", "Không có cài đặt nào để đổi.")
-        updates, secrets = {}, {}
-        for k, v in patch.items():
-            if k in SETTING_RULES:
-                kind, bounds = SETTING_RULES[k]
-                if kind == "bool":
-                    if not isinstance(v, bool):
-                        raise ApiError(400, "invalid_setting", f"{k} phải là true/false.")
-                else:
-                    if isinstance(v, bool) or not isinstance(v, (int, float)) or int(v) != v:
-                        raise ApiError(400, "invalid_setting", f"{k} phải là số nguyên.")
-                    if not bounds[0] <= int(v) <= bounds[1]:
-                        raise ApiError(400, "invalid_setting", f"{k} phải trong khoảng {bounds[0]}–{bounds[1]}.")
-                    v = int(v)
-                updates[k] = v
-            elif k in ("telegram_bot_token", "discord_webhook_url"):
-                if v is not None and (not isinstance(v, str) or not v.strip()):
-                    raise ApiError(400, "invalid_setting", f"{k} không hợp lệ.")
-                secrets[k] = v.strip() if v else None
-            elif k == "telegram_chat_id":
-                if v is not None and not str(v).strip().lstrip("-").isdigit():
-                    raise ApiError(400, "invalid_setting", "Chat ID Telegram phải là số.")
-                updates[k] = str(v).strip() if v is not None else None
-            else:
-                raise ApiError(400, "invalid_setting", f"Cài đặt không hỗ trợ: {k}.")
-        key_of = {"telegram_bot_token": TELEGRAM_TOKEN_KEY, "discord_webhook_url": DISCORD_WEBHOOK_KEY}
-        for k, v in secrets.items():
-            try:
-                if v is None:
-                    self.secrets.delete(key_of[k])
-                else:
-                    self.secrets.set(key_of[k], v)
-            except Exception as e:
-                raise ApiError(500, "secret_store_failed", f"Không lưu được vào Windows Credential Manager ({type(e).__name__}).") from e
-        for k, v in updates.items():
-            self.store.set_setting(k, v)
-        if "max_req_per_sec" in updates:
-            self.budget.set_hard_cap(updates["max_req_per_sec"])
-        self.on_settings_changed(updates)
-        self.publish("credits", self.credits_view())
-        return self.settings_view()
-
-    def on_settings_changed(self, updates: dict) -> None:
-        self.decider.kick()

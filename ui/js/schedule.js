@@ -1,6 +1,6 @@
 /**
  * Pure schedule, week-range, conflict and formatting helpers.
- * Mirrors the frozen backend contract in docs/API-CONTRACT.md.
+ * Mirrors the backend contract in docs/API.md.
  */
 
 export const DAYS = [
@@ -102,6 +102,17 @@ export function expandRange(start, end) {
   return out;
 }
 
+export function attemptInContext(attempt, { semester, session }) {
+  return Boolean(attempt.program_id && attempt.semester_key
+    && attempt.program_id === session?.active_study_program_id && attempt.semester_key === semester?.semester_key);
+}
+
+export function attemptTurnActive(attempt, context) {
+  const { gate } = context;
+  return gate?.status === "open" && !!attempt.turn_id && String(attempt.turn_id) === String(gate.turn_id)
+    && attemptInContext(attempt, context);
+}
+
 /**
  * Format a sorted integer array like [31,32,33,34,35,36,37,39,40,41,42,43,44,45]
  * into compact Vietnamese notation: "T31-37,39-45".
@@ -125,10 +136,19 @@ export function formatWeeksCompact(weeks) {
   return `T${parts.join(",")}`;
 }
 
+export function periodGroups(periods) {
+  const groups = [];
+  for (const n of [...new Set(periods || [])].sort((a, b) => a - b)) {
+    const last = groups.at(-1);
+    if (last?.at(-1) === n - 1) last.push(n);
+    else groups.push([n]);
+  }
+  return groups;
+}
+
 export function formatPeriodsCompact(periods) {
-  if (!Array.isArray(periods) || periods.length === 0) return "";
-  const sorted = [...new Set(periods)].sort((a, b) => a - b);
-  return sorted.length === 1 ? `tiết ${sorted[0]}` : `tiết ${sorted[0]}-${sorted[sorted.length - 1]}`;
+  const labels = periodGroups(periods).map((g) => g.length === 1 ? g[0] : `${g[0]}-${g.at(-1)}`);
+  return labels.length ? `tiết ${labels.join(",")}` : "";
 }
 
 export function dayLabel(day) {
@@ -162,16 +182,23 @@ export function slotsOverlap(slotA, slotB) {
 }
 
 export function classesOverlap(clsA, clsB) {
-  if (!clsA || !clsB || !clsA.parse_ok || !clsB.parse_ok) return { overlap: false, weeks: [] };
+  if (!clsA || !clsB || !clsA.parse_ok || !clsB.parse_ok) return { overlap: false, weeks: [], uncertain: false };
   const weeks = new Set();
+  let uncertain = false;
+  const uncertainShift = (cls, slot) => {
+    const shift = gdtcShiftForSlot(cls, slot);
+    return shift && (!shift.known || formatPeriodsCompact(slot.periods) !== formatPeriodsCompact(shift.periods));
+  };
   for (const sa of clsA.slots || []) {
     for (const sb of clsB.slots || []) {
       const res = slotsOverlap(sa, sb);
       if (res.overlap) res.weeks.forEach((w) => weeks.add(w));
+      else if (sa.day === sb.day && intersectNums(sa.weeks, sb.weeks).length
+               && (uncertainShift(clsA, sa) || uncertainShift(clsB, sb))) uncertain = true;
     }
   }
   const sorted = [...weeks].sort((a, b) => a - b);
-  return { overlap: sorted.length > 0, weeks: sorted };
+  return { overlap: sorted.length > 0, weeks: sorted, uncertain };
 }
 
 export function formatTimeMs(unixSec) {
@@ -215,18 +242,18 @@ export function itemStateMeta(item) {
 }
 
 export function outcomeMeta(outcome) {
-  if (outcome == null) return { code: "đang gửi", label: "Đang gửi…", cls: "inflight" };
+  if (outcome == null) return { code: "inflight", label: "Đang gửi", cls: "inflight" };
   switch (outcome) {
     case "verified":
-      return { code: "verified", label: "verified · Đã xác nhận", cls: "verified" };
+      return { code: "verified", label: "Đã xác nhận", cls: "verified" };
     case "rejected":
-      return { code: "rejected", label: "rejected · Portal từ chối", cls: "rejected" };
+      return { code: "rejected", label: "Bị từ chối", cls: "rejected" };
     case "blocked":
-      return { code: "blocked", label: "blocked · Bot chặn", cls: "blocked" };
+      return { code: "blocked", label: "Bot chặn", cls: "blocked" };
     case "unconfirmed":
-      return { code: "unconfirmed", label: "unconfirmed · Chưa rõ", cls: "unconfirmed" };
+      return { code: "unconfirmed", label: "Chưa rõ", cls: "unconfirmed" };
     default:
-      return { code: String(outcome), label: String(outcome), cls: "blocked" };
+      return { code: String(outcome), label: `Kết quả khác: ${outcome}`, cls: "blocked" };
   }
 }
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json as jsonlib
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -65,9 +66,10 @@ def default_priority(endpoint: str) -> int:
 
 def _retry_after(value) -> float | None:
     try:
-        return max(0.0, float(value))
-    except (TypeError, ValueError):
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return max(0.0, min(seconds, 120.0)) if math.isfinite(seconds) else None
 
 
 class PortalClient:
@@ -130,41 +132,41 @@ class PortalClient:
             ticket = self.budget.acquire(prio, timeout=budget_wait)
         except BudgetBlocked as e:
             raise PortalNotSent(e.reason, str(e)) from e
+        accounting = {}
         try:
             if pre_send is not None:
                 pre_send()
-        except BaseException:
-            self.budget.release(ticket)
-            raise
-        headers = {"Authorization": f"Bearer {token}"} if token else None
-        started = time.monotonic()
-        sent_at = time.time()
-        if on_sent is not None:
-            on_sent(sent_at)
-        try:
-            resp = self._http.request(method, self.api_base + endpoint, params=params, json=json, headers=headers,
-                                      timeout=timeout or self.timeout)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
-            self.budget.release(ticket, error=f"không kết nối được portal: {type(e).__name__}")
-            raise PortalNotSent("connect", f"không kết nối được portal ({type(e).__name__})") from e
-        except httpx.HTTPError as e:
-            self.budget.release(ticket, latency_s=time.monotonic() - started, error=f"{type(e).__name__}")
-            raise PortalAmbiguous(f"không có phản hồi tin được từ portal ({type(e).__name__})") from e
-        latency = time.monotonic() - started
-        text = resp.text
-        data, json_ok = None, False
-        if resp.content:
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            started = time.monotonic()
+            sent_at = time.time()
+            if on_sent is not None:
+                on_sent(sent_at)
+            self.budget.mark_dispatched(ticket)
             try:
-                data = jsonlib.loads(text)
-                json_ok = True
-            except ValueError:
-                pass
-        soft_block = resp.status_code == 200 and bool(resp.content) and not json_ok
-        self.budget.release(ticket, status=resp.status_code, latency_s=latency,
-                            retry_after=_retry_after(resp.headers.get("Retry-After")) if resp.status_code == 429 else None,
-                            soft_block=soft_block, error=None)
-        return PortalResponse(endpoint=endpoint, status=resp.status_code, headers=dict(resp.headers), text=text,
-                              data=data, json_ok=json_ok, latency_ms=int(latency * 1000), sent_at=sent_at)
+                resp = self._http.request(method, self.api_base + endpoint, params=params, json=json, headers=headers,
+                                          timeout=timeout or self.timeout)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+                accounting["error"] = f"không kết nối được portal: {type(e).__name__}"
+                raise PortalNotSent("connect", f"không kết nối được portal ({type(e).__name__})") from e
+            except httpx.HTTPError as e:
+                accounting.update(latency_s=time.monotonic() - started, error=type(e).__name__)
+                raise PortalAmbiguous(f"không có phản hồi tin được từ portal ({type(e).__name__})") from e
+            latency = time.monotonic() - started
+            text = resp.text
+            data, json_ok = None, False
+            if resp.content:
+                try:
+                    data = jsonlib.loads(text)
+                    json_ok = True
+                except ValueError:
+                    pass
+            soft_block = resp.status_code == 200 and bool(resp.content) and not json_ok
+            retry_after = _retry_after(resp.headers.get("Retry-After")) if resp.status_code == 429 else None
+            accounting.update(status=resp.status_code, latency_s=latency, retry_after=retry_after, soft_block=soft_block)
+            return PortalResponse(endpoint=endpoint, status=resp.status_code, headers=dict(resp.headers), text=text,
+                                  data=data, json_ok=json_ok, latency_ms=int(latency * 1000), sent_at=sent_at)
+        finally:
+            self.budget.release(ticket, **accounting)
 
 
 class PortalSession:

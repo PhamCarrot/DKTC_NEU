@@ -1,12 +1,20 @@
 # DKTC_NEU
 
-DKTC_NEU giúp bạn soạn thời khóa biểu, theo dõi ghế trống và đăng ký lớp trên cổng tín chỉ NEU. App chạy trên máy của bạn và lưu kế hoạch theo từng học kỳ.
+DKTC_NEU là app chạy trên máy cá nhân để soạn thời khóa biểu, theo dõi ghế trống và gửi đăng ký lớp trên cổng tín chỉ NEU. Bạn có thể lưu một lớp chính và các lớp dự phòng cho mỗi mục, rồi sắp xếp theo thứ tự ưu tiên.
 
-Đường đọc khi cổng mở đã được đối chiếu với dữ liệu thật. Các luồng gửi đăng ký mới được kiểm trên cổng mô phỏng. Lần đầu dùng tài khoản thật, hãy thử ở chế độ chỉ đọc. Hủy và chuyển lớp trên cổng NEU đang bị khóa.
+![Thời khóa biểu và kế hoạch đăng ký DKTC_NEU](docs/images/planner.png)
 
-## Cài đặt và chạy (Windows)
+*Giao diện chạy với dữ liệu mô phỏng.*
 
-Yêu cầu Python 3.11 trở lên. Chạy các lệnh sau trong PowerShell tại thư mục gốc dự án:
+Bản hiện tại phù hợp để soạn lịch, canh ghế và thử các luồng đăng ký. Việc gửi lệnh mới được kiểm trên cổng mô phỏng. Nếu thử đăng ký trên cổng thật, hãy theo dõi kết quả trực tiếp trên cổng. Nhánh `main` khóa hủy và chuyển lớp trên cổng thật.
+
+## Cài đặt
+
+Cần Python 3.11 trở lên.
+
+### Windows
+
+Chạy trong PowerShell tại thư mục dự án.
 
 ```powershell
 python -m venv .venv
@@ -14,25 +22,41 @@ python -m venv .venv
 .\start.bat
 ```
 
-Mặc định giao diện web mở tại `http://127.0.0.1:8788`.
-
-Để dùng tài khoản thật ở chế độ chỉ đọc, chạy lệnh dưới đây. `PortalClient` sẽ chặn các request ghi.
+Launcher mở `http://127.0.0.1:8788` sau khi app trả lời. Khi dùng tài khoản thật lần đầu, chạy trực tiếp ở chế độ chỉ đọc rồi mở địa chỉ trên.
 
 ```powershell
-.\.venv\Scripts\python.exe app.py --port 8788 --data-dir data-real --secret-store memory --read-only
+.\.venv\Scripts\python.exe app.py --read-only --secret-store memory
 ```
 
-Các tùy chọn khởi động khác của `app.py`: `--port`, `--data-dir`, `--api-base`, `--secret-store (keyring|memory)`, `--read-only`. Có thể dùng `supervise.py` để tự động khởi động lại tiến trình khi cần.
+### macOS và Linux
 
-## Soạn lịch và đăng ký
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python app.py --read-only --secret-store memory
+```
 
-1. Đăng nhập bằng tài khoản sinh viên rồi chọn đúng chương trình đào tạo và học kỳ.
-2. Thêm lớp từ lưới tuần hoặc Danh mục. Mỗi mục có một lớp chính và các lớp dự phòng xếp theo thứ tự bạn muốn. Nếu trường chia đợt theo mức 18 và 25 tín chỉ, đặt hai mốc trong **Lịch đăng ký**.
-3. Mục **Chỉ báo** theo dõi ghế trống. Để bot gửi lệnh, chọn **Tự động** cho từng mục, bật công tắc **Tự đăng ký** và giữ app chạy. Công tắc này mặc định tắt.
-4. Xem kết quả trong **Nhật ký gửi**. Với lệnh **Chưa xác nhận**, hãy kiểm tra danh sách lớp trên cổng NEU trước khi thử lại. Nếu app báo lệnh cũ thiếu chương trình học, xác nhận kết quả của từng lệnh trong Nhật ký gửi.
+Mở `http://127.0.0.1:8788` trong trình duyệt. Dùng `--secret-store memory` nếu máy chưa có trình lưu bí mật tương thích với Python keyring. Với chế độ này, bạn phải nhập lại thông tin đăng nhập và thông tin gửi thông báo sau mỗi lần khởi động. Mỗi thư mục dữ liệu chỉ nên dùng với một tiến trình app. Quy trình macOS và Linux dựa trên lệnh chạy trực tiếp và chưa được kiểm trên các hệ điều hành đó.
+
+## Soạn lịch và canh ghế
+
+1. Đăng nhập rồi chọn đúng chương trình đào tạo và học kỳ.
+2. Thêm lớp từ lưới tuần hoặc Danh mục. Xếp lớp chính và các lớp dự phòng. Nếu trường chia lịch đăng ký theo mức 18 và 25 tín chỉ, đặt hai mốc trong **Lịch đăng ký**.
+3. Chọn **Chỉ báo** để theo dõi ghế. Muốn bot gửi đăng ký, chạy app ở chế độ cho phép gửi, chọn **Tự động** cho các mục cần gửi, bật công tắc **Tự đăng ký** và giữ app chạy. Công tắc mặc định tắt.
+4. Xem kết quả trong **Nhật ký gửi**. Nếu lệnh hiện **Chưa xác nhận**, kiểm tra danh sách lớp trên cổng NEU trước khi thử lại.
+
+![Danh mục lớp và thông tin ghế trong DKTC_NEU](docs/images/catalog.png)
+
+## Thông báo Telegram và Discord
+
+Mở **Cài đặt**. Điền token bot và chat ID cho Telegram, hoặc webhook cho Discord. Bật kênh tương ứng rồi bấm **Gửi tin thử** để kiểm tra nơi nhận.
 
 ## Tài liệu kỹ thuật
 
 - [Kiến trúc hệ thống](docs/ARCHITECTURE.md)
-- [API cục bộ (REST & SSE)](docs/API.md)
+- [API cục bộ](docs/API.md)
 - [Đặc tả cổng tinchi.neu.edu.vn](docs/PORTAL.md)
+
+## Giấy phép
+
+[GNU Affero General Public License v3.0](LICENSE).

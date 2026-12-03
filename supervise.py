@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 import time
+import webbrowser
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
-from app import EXIT_ALREADY_RUNNING
+from app import DEFAULT_PORT, EXIT_ALREADY_RUNNING
 
 ROOT = Path(__file__).parent
 CHILD_CMD = [sys.executable, "app.py"]
@@ -14,20 +17,39 @@ RESTART_DELAY = 10
 MAX_RAPID = 5
 RAPID_WINDOW = 180
 LONG_PAUSE = 300
+STARTUP_TIMEOUT = 30
+APP_URL = f"http://127.0.0.1:{DEFAULT_PORT}/"
 
 
 def log(msg: str) -> None:
     print(f"[supervise {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def main() -> None:
+def main(*, open_browser: bool = False) -> None:
     try:
-        _supervise()
+        _supervise(open_browser=open_browser)
     except KeyboardInterrupt:
         log("Ctrl+C — exiting")
 
 
-def _supervise() -> None:
+def _wait_for_app(proc: subprocess.Popen) -> bool:
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while proc.poll() is None and time.monotonic() < deadline:
+        conn = HTTPConnection("127.0.0.1", DEFAULT_PORT, timeout=0.5)
+        try:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            if response.status == 200 and b'<meta name="neu-mutation-token"' in response.read(4096):
+                return proc.poll() is None
+        except (OSError, HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.2)
+    return False
+
+
+def _supervise(*, open_browser: bool = False) -> None:
     restarts: list[float] = []
     attempt = 0
     while True:
@@ -40,6 +62,17 @@ def _supervise() -> None:
             time.sleep(LONG_PAUSE)
             continue
         try:
+            if open_browser:
+                if _wait_for_app(proc):
+                    open_browser = False
+                    try:
+                        opened = webbrowser.open(APP_URL)
+                    except (OSError, webbrowser.Error):
+                        opened = False
+                    if not opened:
+                        log(f"Open {APP_URL} in your browser.")
+                elif proc.poll() is None:
+                    log(f"DKTC_NEU is still starting. Open {APP_URL} when it is ready.")
             rc = proc.wait()
         except KeyboardInterrupt:
             log("Ctrl+C — waiting for the monitor to shut down")
@@ -66,4 +99,6 @@ def _supervise() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Run and supervise DKTC_NEU.")
+    parser.add_argument("--open-browser", action="store_true", help="Open the browser after the app is ready.")
+    main(open_browser=parser.parse_args().open_browser)

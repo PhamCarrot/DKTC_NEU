@@ -25,33 +25,50 @@ App lắng nghe trên `http://127.0.0.1:8788` theo mặc định. Trình duyệt
 | Nhật ký lệnh ghi | `GET /api/attempts`, `POST /api/attempts/<attempt_id>/resolve-unconfirmed` |
 | Cài đặt, lịch tín chỉ & thử thông báo | `GET /api/settings`, `PATCH /api/settings`, `PUT /api/credit-schedule`, `DELETE /api/credit-schedule`, `POST /api/notify/test` |
 
-### Ghi chú hành vi quan trọng
+## Dữ liệu cho giao diện
 
-- `GET /api/state` trả snapshot gồm `server_time`, `last_event_id`, `session`, `semester`, `capabilities`, `gate`, `health`, `credits`, `registered_sync`, `settings`, `catalog_types`, `plan`, `plan_other_semesters`, `registered`, `alerts` và tối đa 20 lần thử trong `recent_attempts`.
-- `GET /api/attempts` nhận bộ lọc `outcome`, `action` và `item_id`. `limit` mặc định là 500. Server giới hạn giá trị trong khoảng 1–2.000 và trả `400 invalid_limit` nếu không phải số nguyên.
-- `capabilities`: Gồm `read_only`, `register_enabled`, `drop_enabled`, `transfer_enabled`, `auto_upgrade_enabled` và `lock_reason`. `read_only` phản ánh cờ khởi động `--read-only`. Khi bật, mọi quyền ghi bị tắt và đăng ký tay trả lần thử `blocked`. Trên cổng NEU khi khóa tay trong code đang bật, `/api/actions/drop` và `/api/actions/swap` trả `403 capability_locked`.
-- Đổi lớp giữ chỗ đích cùng các lệnh đang bay và dừng chuỗi khi đợt, chương trình hoặc học kỳ đổi. Kết quả chuyển nhóm chờ lớp mới xuất hiện và lớp cũ biến mất.
-- `credits`: Gồm `used`, `cap` (`18` hoặc `25`), `cap_source` (`default`, `schedule_round1`, `schedule_round2`, `registered_over_18`), `schedule` và `planned_total`. `PUT /api/credit-schedule` lưu lịch cho học kỳ đang soạn. Trần mặc định là 18, tăng lên 25 khi đến `round2_at` hoặc khi danh sách đã đăng ký cho thấy tổng số tín chỉ vượt 18. Khi trần tăng, engine xét mở lại các mục từng bị dừng do `over_credit`. Với học kỳ chỉ có một mức 25, đặt `round2_at` ngay sau `round1_at`.
-- Hai mốc lịch tín chỉ được lưu theo phút. Khi tiền kiểm báo vượt trần, app chặn đăng ký tay và không mở đường xác nhận bỏ qua.
-- Lớp đặc biệt: Các lớp thuộc môn đã bị ẩn khỏi danh mục có thể có `regist_type: null` trong `registered`; mọi lớp có lớp con thực hành/bài tập (`NumberOfChilds > 0` hoặc `ParentID`) bị chặn ở cả `precheck`, đăng ký tay lẫn tự đăng ký. Lỗi `precheck_failed` chỉ báo trạng thái lỗi máy chủ/mạng, không lộ đường dẫn nội bộ của portal.
-- Mỗi lớp trong `registered` có `can_delete` và `can_transfer`, lấy từ `IsDelete` và `IsTranfer` của dòng `Rows`. Quyền thực hiện còn cần cờ tương ứng trong `gate.allow`, quyền ghi trong `capabilities` và các điều kiện an toàn của lớp.
-- `GET /api/classes`: Mặc định trả danh mục đang soạn. `course_id` lọc theo mã `StudyUnitID`. Kết hợp `course_id` với `include_hidden=1` hoặc `include_hidden=true` để lấy lớp cùng môn, gồm các lớp có `regist_type: null`, mỗi mã lớp một lần. Với môn đã đăng ký mà bộ đệm thiếu lớp thay thế, app có thể đọc thêm lớp theo mã môn từ cổng. Lỗi đọc trả `502 portal_unreachable`.
-- `POST /api/actions/swap` dùng `acknowledge_warnings` cho chuyển nhóm cùng môn khi lịch chưa đọc được hoặc có xung đột. Sự kiện `attempt` do người dùng xác nhận kết quả có `manually_resolved: true`.
-- Các trường `regist_type` trong thao tác ghi nhận mã chữ và số, tối đa 12 ký tự. Mã sai cú pháp trả `400 invalid_body`. `precheck.local_check.credit_unknown` báo thiếu số tín chỉ đã dùng hoặc số tín chỉ của lớp.
-- Yêu cầu JSON tối đa 256 KiB. Mỗi học kỳ nhận tối đa 500 mục, mỗi mục tối đa 50 dự phòng. Khi đổi lựa chọn cùng chế độ, server kiểm kiểu dữ liệu và chế độ trước khi ghi lựa chọn.
-- `health.quota_checked_at` được cập nhật trong sự kiện sức khỏe để hiện tuổi dữ liệu quota.
+### Trạng thái và sự kiện
+
+- `GET /api/state` trả ảnh trạng thái gồm `server_time`, `last_event_id`, `session`, `semester`, `capabilities`, `gate`, `health`, `credits`, `registered_sync`, `settings`, `catalog_types`, `plan`, `plan_other_semesters`, `registered`, `alerts` và tối đa 20 lệnh trong `recent_attempts`.
+- `health.quota_checked_at` là thời điểm đọc quota gần nhất. Giao diện lấy mốc này từ sự kiện `health` để hiện tuổi dữ liệu.
+
+### Danh mục và kế hoạch
+
+- `GET /api/classes` mặc định trả danh mục của học kỳ đang soạn. `course_id` lọc theo `StudyUnitID`. Thêm `include_hidden=1` hoặc `include_hidden=true` để lấy cả các lớp cùng môn bị ẩn khỏi danh mục. Mỗi mã lớp xuất hiện một lần. Lớp ẩn có thể có `regist_type: null`. Nếu thiếu dữ liệu trong bộ đệm, app có thể đọc thêm từ cổng. Lỗi đọc trả `502 portal_unreachable`.
+- Mỗi học kỳ có tối đa 500 mục và mỗi mục có tối đa 50 lớp dự phòng. Khi sửa danh sách lớp cùng chế độ của mục, app kiểm tra cả hai trước khi lưu. Kích thước JSON yêu cầu tối đa 256 KiB.
+
+### Tín chỉ
+
+- `credits` có `used`, `cap`, `cap_source`, `schedule` và `planned_total`. Các giá trị `cap_source` gồm `default`, `schedule_round1`, `schedule_round2` và `registered_over_18`.
+- `PUT /api/credit-schedule` lưu hai mốc theo phút cho học kỳ đang soạn. Trần mặc định là 18 tín chỉ. Trần tăng lên 25 khi tới `round2_at` hoặc tổng tín chỉ đã đăng ký vượt 18. App xét mở lại các mục từng dừng vì `over_credit`. Nếu kỳ chỉ có trần 25, đặt `round2_at` ngay sau `round1_at`.
+
+## Gửi lệnh và đọc kết quả
+
+### Quyền gửi
+
+- `capabilities` có `read_only`, `register_enabled`, `drop_enabled`, `transfer_enabled`, `auto_upgrade_enabled` và `lock_reason`. Chạy với `--read-only` tắt mọi quyền gửi. Đăng ký tay trả kết quả `blocked`. Khi khóa tay đang bật trên cổng NEU, `/api/actions/drop` và `/api/actions/swap` trả `403 capability_locked`.
+- Mỗi lớp trong `registered` có `can_delete` và `can_transfer`, lấy từ `IsDelete` và `IsTranfer` trong `Rows`. App kiểm tra thêm `gate.allow`, `capabilities` và điều kiện của từng lớp.
+
+### Kiểm tra trước khi gửi
+
+- Các trường `regist_type` trong lệnh ghi nhận mã chữ và số dài tối đa 12 ký tự. Mã sai trả `400 invalid_body`.
+- `precheck.local_check.credit_unknown` báo thiếu số tín chỉ đã dùng hoặc số tín chỉ của lớp. App chặn lệnh vượt trần tín chỉ, kể cả khi đăng ký tay. Các lớp thuộc nhóm cha–con cũng bị chặn khi tiền kiểm, đăng ký tay và tự đăng ký. Lỗi `precheck_failed` chỉ báo lỗi đọc từ cổng hoặc lỗi mạng.
+- `POST /api/actions/swap` nhận `acknowledge_warnings` để xác nhận cảnh báo lịch chưa đọc được hoặc xung đột khi chuyển nhóm cùng môn. App giữ chỗ cho lớp đích khi xử lý song song và dừng chuỗi khi đợt, chương trình hoặc học kỳ đổi. Chuyển nhóm chỉ được xác nhận khi danh sách đã đăng ký có lớp mới và đã bỏ lớp cũ.
 
 ### Khi một lệnh vẫn chưa rõ kết quả
 
-Người dùng kiểm tra danh sách lớp trên cổng NEU trước. Hai API dưới đây ghi nhận kết quả trên máy.
+`GET /api/attempts` lọc theo `outcome`, `action` và `item_id`. `limit` mặc định là 500 và nhận số nguyên từ 1 đến 2.000. Giá trị sai trả `400 invalid_limit`.
 
-- `POST /api/plan/items/<id>/resolve-unconfirmed` nhận `{"resolution": "paused" | "waiting"}`. API trả `409 turn_still_active` nếu đợt gốc vẫn mở cho đúng chương trình và học kỳ. Nếu mục có lệnh cũ thiếu mã chương trình, API trả `409 reconcile_pending` để người dùng chuyển sang xác nhận từng lệnh.
-- `POST /api/attempts/<attempt_id>/resolve-unconfirmed` nhận `{"resolution": "applied" | "not_applied"}` và trả `attempt` cùng `plan_item` nếu có. API trả `404 not_found` nếu thiếu lệnh, `409 not_unconfirmed` nếu lệnh đã kết thúc, hoặc `409 turn_still_active` nếu vẫn có thể đối soát tự động trong đợt gốc. Lệnh cũ thiếu mã chương trình dùng được cách này kể cả khi cổng đang mở.
-- `pending_unconfirmed_turns` liệt kê các đợt có lệnh chờ thuộc chương trình và học kỳ đang xem. `can_resolve_unconfirmed` cho biết có thể mở khóa mục. Nếu `requires_attempt_resolution` là `true`, giao diện dẫn sang Nhật ký gửi. Nhật ký có `program_id` và `can_resolve_unconfirmed` cho từng lệnh. Cảnh báo có `attempt_id` để người dùng xác nhận đúng lệnh.
+Sau khi kiểm tra danh sách lớp trên cổng NEU, người dùng có thể ghi nhận kết quả trên máy qua một trong hai API sau.
+
+- `POST /api/plan/items/<id>/resolve-unconfirmed` nhận `{"resolution": "paused" | "waiting"}`. Trả `409 turn_still_active` nếu đợt gốc vẫn mở cho đúng chương trình và học kỳ. Trả `409 reconcile_pending` nếu mục cần người dùng xác nhận từng lệnh.
+- `POST /api/attempts/<attempt_id>/resolve-unconfirmed` nhận `{"resolution": "applied" | "not_applied"}`. Trả `attempt` cùng `plan_item` nếu có. Trả `404 not_found` nếu không tìm thấy lệnh, `409 not_unconfirmed` nếu lệnh đã kết thúc, hoặc `409 turn_still_active` nếu vẫn đối soát tự động được trong đợt gốc. Sự kiện `attempt` của lần xác nhận này có `manually_resolved: true`.
+
+Mục kế hoạch có `pending_unconfirmed_turns` cho các đợt thuộc chương trình và học kỳ đang xem, cùng `last_attempt.turn_id` cho lần gửi gần nhất. `can_resolve_unconfirmed` cho biết có thể mở khóa mục. Khi `requires_attempt_resolution` là `true`, giao diện hiện nút **Xem Nhật ký**. Nhật ký trả `program_id` và `can_resolve_unconfirmed` cho từng lệnh. Cảnh báo có `attempt_id` để người dùng chọn đúng lệnh.
 
 ## Tham số cài đặt (`/api/settings`)
 
-Cài đặt `credit_cap` chỉnh tay đã bị loại bỏ (`PATCH /api/settings` với khóa lạ trả `400 invalid_setting`).
+`PATCH /api/settings` trả `400 invalid_setting` nếu khóa không có trong bảng.
 
 | Khóa cài đặt | Kiểu / Mặc định / Giới hạn |
 | --- | --- |

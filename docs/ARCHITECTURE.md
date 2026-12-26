@@ -25,7 +25,7 @@ Flask chạy trên máy người dùng tại `127.0.0.1` và phục vụ giao di
 
 ## Đọc dữ liệu từ cổng
 
-App đọc quota để biết cổng có cho đăng ký ở học kỳ đang soạn hay không. Khi cổng mở, vòng quota thử đọc danh sách đã đăng ký cho đến khi nhận được `Rows` hợp lệ. Danh mục và số ghế cập nhật ở luồng riêng. Khi cổng mở sau trạng thái đóng hoặc chưa cho đăng ký, app yêu cầu tải lại danh mục nếu chưa có lớp. Việc lấy thêm lớp ẩn chạy trong luồng danh mục để bước đọc lại kết quả không phải chờ.
+App đọc quota để biết cổng có cho đăng ký ở học kỳ đang soạn hay không. Khi cổng mở, vòng quota yêu cầu đọc danh sách đã đăng ký cho đến khi nhận được `Rows` hợp lệ, sau đó đọc lại định kỳ. Việc đọc này chạy ở luồng riêng, mỗi lúc một lượt, nên phản hồi chậm không làm trễ nhịp quota. Nếu cổng đóng rồi mở lại trong lúc đọc, app đọc lại trước khi cho tự gửi. Danh mục và số ghế cập nhật ở luồng riêng. Khi cổng mở sau trạng thái đóng hoặc chưa cho đăng ký, app yêu cầu tải lại danh mục nếu chưa có lớp. Việc lấy thêm lớp ẩn chạy trong luồng danh mục để bước đọc lại kết quả không phải chờ.
 
 App gắn mỗi lần đọc vào phiên đăng nhập, chương trình, học kỳ và phiên bản bộ đệm hiện hành. Khi đổi chương trình, app xóa dữ liệu đã đọc từ cổng và giữ kế hoạch đã lưu. Phản hồi về muộn từ phiên hay chương trình cũ bị bỏ. App dùng đối tượng xác thực riêng khi thử đăng nhập để giữ phiên đang hoạt động.
 

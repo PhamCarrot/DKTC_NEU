@@ -131,9 +131,11 @@ class GateMixin:
         return self.gate.turn_id(), self.program_id(), self.semester_key()
 
     def _gate_baseline(self) -> None:
+        burst = self.burst
         snap = self.registered_sync.read_now()
         with self.lock, self._burst_lock:
-            if not snap.valid or snap.context != self.registered_context() or self.gate_state()["status"] != "open":
+            if (self.burst is not burst or not snap.valid or snap.context != self.registered_context()
+                    or self.gate_state()["status"] != "open"):
                 return
             self.burst["baseline_done"] = True
         self.decider.kick()
@@ -271,14 +273,19 @@ class GateLoop:
         self.registered_interval = registered_interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="gate-loop", daemon=True)
+        self._sync_busy = threading.Event()
+        self._sync_thread = threading.Thread(target=self._run_sync, name="registered-loop", daemon=True)
         self._last_sync = 0.0
 
     def start(self) -> None:
         self._thread.start()
+        self._sync_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._thread.join()
+        self._sync_busy.set()
+        self._sync_thread.join()
 
     def request_sync(self) -> None:
         self._last_sync = 0.0
@@ -292,6 +299,18 @@ class GateLoop:
                 log.exception("vòng cổng lỗi")
             self._stop.wait(max(0.05, self.quota_interval - (time.monotonic() - started)))
 
+    def _run_sync(self) -> None:
+        while not self._stop.is_set():
+            self._sync_busy.wait()
+            if self._stop.is_set():
+                return
+            try:
+                self.rt._gate_baseline()
+            except Exception:
+                log.exception("vòng đọc lớp đã đăng ký lỗi")
+            finally:
+                self._sync_busy.clear()
+
     def _tick(self) -> None:
         rt = self.rt
         rt.check_credit_cap_transition()
@@ -301,8 +320,9 @@ class GateLoop:
         state = rt.poll_quota()
         if state["status"] != "open":
             return
-        if (not rt.burst_ready() or not rt.registered_sync_view()["valid"]
+        if not self._sync_busy.is_set() and (
+                not rt.burst_ready() or not rt.registered_sync_view()["valid"]
                 or time.monotonic() - self._last_sync >= self.registered_interval):
             self._last_sync = time.monotonic()
-            rt._gate_baseline()
+            self._sync_busy.set()
         rt.reconcile_tick()

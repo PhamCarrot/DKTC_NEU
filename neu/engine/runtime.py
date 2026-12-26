@@ -45,6 +45,7 @@ class Runtime(SessionMixin, GateMixin, CatalogMixin, PlannerMixin, ReconcileMixi
         self.bus = EventBus()
         self.lock = threading.RLock()
         self._emit_lock = threading.RLock()
+        self._settings_lock = threading.Lock()
         self.store = Store(self.data_dir, on_corrupt=self._on_db_corrupt)
         default_profile = Path(__file__).resolve().parents[2] / "data"
         self.secrets = secrets if secrets is not None else KeyringSecretStore(
@@ -79,7 +80,7 @@ class Runtime(SessionMixin, GateMixin, CatalogMixin, PlannerMixin, ReconcileMixi
         self._login_candidate: SingleFlightAuth | None = None
         self._context_generation = 0
         self._year_terms: dict | None = None
-        self._prechecks: dict[tuple[str, str], tuple[float, dict]] = {}
+        self._prechecks: dict[tuple[str, str], tuple[float, dict, tuple]] = {}
         self._expected_removals: set[str] = set()
         self.full_marks: dict[str, tuple] = {}
         self._unknown_retries: dict[tuple[str, str], dict] = {}

@@ -436,6 +436,12 @@ function structuralWriteBlock(m, cls) {
   return classWriteBlock(m, cls) || (cls.is_parent_child ? PARENT_CHILD_REASON : null);
 }
 
+export function registrationContext(m, cls) {
+  const key = (c) => [c?.class_id, c?.course_id, c?.regist_type, c?.credits, c?.schedule_raw, c?.parse_ok, c?.is_parent_child, c?.professor];
+  return JSON.stringify([m.s.session?.active_study_program_id, m.s.semester?.semester_key,
+    m.s.gate?.turn_id, m.s.gate?.status, m.s.credits?.cap, key(cls), m.registered.map(key)]);
+}
+
 export function registerBlock(m, cls) {
   return m.write.register.reason || structuralWriteBlock(m, cls);
 }

@@ -323,8 +323,11 @@ class PlannerMixin(SettingsMixin):
             raise ApiError(409, "setup_incomplete", "Chọn học kỳ trước khi soạn lịch.")
         flags = self._plan_flags(body)
         refs = [{"class_id": body.get("class_id"), "regist_type": body.get("regist_type")}] + self._backups(body.get("backups", []))
-        options = [self._option(r) for r in refs]
-        with self.lock:
+        with self._settings_lock, self.lock:
+            self._check_expected_auto(body)
+            if key != self.semester_key():
+                raise ApiError(409, "setup_incomplete", "Học kỳ vừa đổi. Hãy chọn lại lớp.")
+            options = [self._option(r) for r in refs]
             self._check_unique(options, None)
             items = self._active_items()
             if len(items) >= 500:
@@ -360,9 +363,17 @@ class PlannerMixin(SettingsMixin):
 
     def patch_item(self, item_id: str, patch: dict) -> dict:
         flags = self._plan_flags(patch)
-        with self.lock:
+        with self._settings_lock, self.lock:
+            self._check_expected_auto(patch)
             it = self._get_item(item_id)
+            options = None
+            if "append_backup" in patch:
+                if "primary" in patch or "backups" in patch:
+                    raise ApiError(400, "invalid_body", "Chỉ thêm dự phòng hoặc thay danh sách lớp trong một lần.")
+                patch = {**patch, "backups": [*it["options"][1:], patch["append_backup"]]}
             if "primary" in patch or "backups" in patch:
+                if "expected_options" in patch and patch["expected_options"] != [o["class_id"] for o in it["options"]]:
+                    raise ApiError(409, "stale_options", "Danh sách lớp vừa đổi. Hãy kiểm tra lại thứ tự trước khi sửa.")
                 if it["state"] == "unconfirmed" or self.item_locked(item_id):
                     raise ApiError(409, "item_locked", "Mục đang chờ đối soát, chưa sửa được lớp.")
                 primary = patch.get("primary", it["options"][0])
@@ -379,15 +390,12 @@ class PlannerMixin(SettingsMixin):
                     if old:
                         o["stopped_reason"] = old["stopped_reason"]
                         o["tried_after_unknown"] = old["tried_after_unknown"]
-                self.store.replace_options(item_id, options)
                 if it["held_class_id"]:
                     rank = ids.index(it["held_class_id"])
-                    fields = {"held_rank": rank}
+                    flags["held_rank"] = rank
                     if it["state"] in ("held", "done"):
-                        fields["state"] = "done" if rank == 0 else "held"
-                    self.store.update_item(item_id, **fields)
-            if flags:
-                self.store.update_item(item_id, **flags)
+                        flags["state"] = "done" if rank == 0 else "held"
+            self.store.update_item(item_id, options=options, **flags)
         self._plan_changed()
         return self.item_view(item_id)
 

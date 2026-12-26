@@ -3,10 +3,10 @@ from __future__ import annotations
 import logging
 import time
 
-from neu import adapter, schedule
+from neu import adapter
 from neu.engine import ApiError, _num
 from neu.engine.budget import PRIO_READBACK
-from neu.portal import READ_ONLY_REASON
+from neu.engine.eligibility import confirmation_details, registration_conflicts
 from neu.store import new_id
 
 log = logging.getLogger("neu.runtime")
@@ -75,7 +75,7 @@ class ActionsMixin:
                 raise self.Blocked("Chương trình hoặc học kỳ vừa đổi; chọn lại lớp.")
 
         if src["course_id"] == dst["course_id"]:
-            ok, why = self.gate.allows("transfer", self.semester_key())
+            ok, why = self.gate.allows("transfer", self.semester_key(), dst["regist_type"])
             if not ok:
                 raise ApiError(409, "gate_closed", f"Cổng chưa cho phép chuyển lớp: {why}")
             atts = [self.swaps.transfer(item, src, dst, "manual", authorize=authorize,
@@ -120,23 +120,7 @@ class ActionsMixin:
         return live, self.raw.get(cid) or cls.get("raw")
 
     def _local_checks(self, cls: dict, *, include_reservations: bool) -> dict:
-        reg = [r for r in self.store.registered(self.semester_key()) if r["class_id"] != cls["class_id"]]
-        conflicts = []
-        cls_empty = bool(cls.get("parse_ok")) and not (cls.get("slots") or [])
-        for r in reg:
-            rc = self.find_class(r["class_id"]) or {}
-            name = rc.get("course_name") or (r.get("raw") or {}).get(adapter.F_CLASS_NAME) or r["class_id"]
-            if r.get("course_id") and r["course_id"] == cls["course_id"]:
-                conflicts.append(f"Đã đăng ký môn này ở lớp {r['class_id']}")
-                continue
-            if cls_empty or (r.get("parse_ok") and not (r.get("slots") or [])):
-                continue
-            if cls.get("parse_ok") and not r.get("parse_ok"):
-                conflicts.append(f"Không kiểm được trùng với lớp đã ĐK có lịch lỗi ({name})")
-            elif cls.get("parse_ok"):
-                weeks = schedule.overlap_weeks(cls["slots"], r["slots"])
-                if weeks:
-                    conflicts.append(f"{name} ({r['class_id']}) · {schedule.format_weeks(weeks)}")
+        conflicts = registration_conflicts(cls, self.store.registered(self.semester_key()))
         used = self.credits_used()
         cap, _ = self.effective_credit_cap(used=used)
         credits = self.class_credits(cls)
@@ -169,7 +153,10 @@ class ActionsMixin:
         cls = self.find_class(str(body.get("class_id") or ""), body.get("regist_type"))
         if not cls:
             raise ApiError(404, "class_not_found", "Không tìm thấy lớp trong danh mục học kỳ đang soạn.")
-        live, raw = self._sample(cls, refresh_if_stale=True)
+        live, _ = self._sample(cls, refresh_if_stale=True)
+        cls = self.find_class(cls["class_id"], cls["regist_type"])
+        raw = cls and cls.get("raw")
+        turn_id = self.gate.turn_id()
         if not raw:
             raise ApiError(409, "no_class_object", "Chưa có đối tượng lớp để hỏi server; bấm làm mới danh mục.")
         self._assert_action_context(context)
@@ -184,7 +171,7 @@ class ActionsMixin:
             raise ApiError(502, "precheck_failed", msg)
         self._assert_action_context(context)
         server = r.data
-        allowed, reason = self.gate.allows("regist", self.semester_key())
+        allowed, reason = self.gate.allows("regist", self.semester_key(), cls["regist_type"])
         local = self._local_checks(cls, include_reservations=True)
         is_full = bool(server.get(adapter.F_CHK_FULL))
         is_conflict = bool(server.get(adapter.F_CHK_CONFLICT))
@@ -206,7 +193,8 @@ class ActionsMixin:
         }
         with self.lock:
             self._assert_action_context(context)
-            self._prechecks[(cls["class_id"], cls["regist_type"])] = (time.time(), result)
+            details = confirmation_details(cls, local, turn_id)
+            self._prechecks[(cls["class_id"], cls["regist_type"])] = (time.monotonic(), result, details)
         return result
 
     def _assert_action_context(self, context: tuple) -> None:
@@ -241,14 +229,16 @@ class ActionsMixin:
                 self._blank_attempt(target, item),
                 "Lớp có lớp con thực hành/bài tập (NumberOfChilds/ParentID); app chặn gửi cả tay lẫn tự động."), item)
         precheck_key = (cls["class_id"], cls["regist_type"])
-        cached = self._prechecks.pop(precheck_key, None)
-        if cached and time.time() - cached[0] <= self.PRECHECK_TTL and (not body.get("precheck_id")
-                                                                         or body["precheck_id"] == cached[1]["precheck_id"]):
-            pre = cached[1]
-        else:
-            pre = self.precheck({"class_id": cls["class_id"], "regist_type": cls["regist_type"]})
-            self._prechecks.pop(precheck_key, None)
-        self._assert_action_context(context)
+        requested = body.get("precheck_id")
+        if not requested:
+            requested = self.precheck(target)["precheck_id"]
+        with self.lock:
+            self._assert_action_context(context)
+            cached = self._prechecks.get(precheck_key)
+            if not cached or requested != cached[1]["precheck_id"]:
+                return self._manual_result(self.executor._blocked(
+                    self._blank_attempt(target, item), "Phiếu kiểm tra không còn hiệu lực. Hãy kiểm tra lại."), item)
+            checked_at, pre, details = self._prechecks.pop(precheck_key)
         if not pre["gate_open"]:
             return self._manual_result(self.executor._blocked(self._blank_attempt(target, item),
                                                               f"Cổng chưa cho phép: {pre['gate_reason']}"), item)
@@ -280,11 +270,27 @@ class ActionsMixin:
         if not self.locks.try_acquire(attempt_id, item_id=item_id, courses=courses):
             return self._manual_result(self.executor._blocked(
                 self._blank_attempt(target, item), "Đang có lệnh ghi khác cho mục hoặc môn này."), item)
+
+        def checked_class():
+            with self.lock:
+                if context != self.read_context() or time.monotonic() - checked_at > self.PRECHECK_TTL:
+                    raise self.Blocked("Phiên hoặc phiếu kiểm tra đã hết hiệu lực. Hãy kiểm tra lại.")
+                current = self.find_class(*precheck_key)
+                if not current or not current.get("raw") or current["class_id"] in self.registered_ids():
+                    raise self.Blocked("Lớp không còn trong danh mục hoặc đã đăng ký. Hãy kiểm tra lại.")
+                local = self._local_checks(current, include_reservations=False)
+                if (confirmation_details(current, local, self.gate.turn_id()) != details
+                        or current["course_id"] != target["course_id"] or adapter.is_parent_or_child(current["raw"])):
+                    raise self.Blocked("Thông tin lớp, đợt hoặc xung đột lịch vừa đổi. Hãy kiểm tra lại trước khi gửi.")
+                return current, local
+
         attempt = None
         try:
-            self._assert_action_context(context)
-            _, raw = self._sample(cls, refresh_if_stale=False)
-            local = self._local_checks(cls, include_reservations=False)
+            try:
+                cls, local = checked_class()
+            except self.Blocked as error:
+                return self._manual_result(self.executor._blocked(self._blank_attempt(target, item), str(error)), item)
+            raw = cls["raw"]
             why = self.reservations.try_reserve(attempt_id, course=cls["course_id"], credits=local["credits"],
                                                 slots=cls["slots"], parse_ok=bool(cls["parse_ok"]),
                                                 used=local["used"], cap=local["cap"], item_id=item_id)
@@ -293,13 +299,10 @@ class ActionsMixin:
                     self._blank_attempt(target, item), f"Sổ giữ chỗ chặn: {why}."), item)
 
             def authorize():
-                if context != self.read_context():
-                    raise self.Blocked("Chương trình hoặc học kỳ vừa đổi; chọn lại lớp.")
-                used = self.credits_used()
-                cap, _ = self.effective_credit_cap(used=used)
-                why_live = self.reservations.check(course=cls["course_id"], credits=self.class_credits(cls),
-                                                    slots=cls["slots"], parse_ok=bool(cls["parse_ok"]),
-                                                    used=used, cap=cap, ignore=attempt_id)
+                current, latest = checked_class()
+                why_live = self.reservations.check(course=current["course_id"], credits=latest["credits"],
+                                                    slots=current["slots"], parse_ok=bool(current["parse_ok"]),
+                                                    used=latest["used"], cap=latest["cap"], ignore=attempt_id)
                 if why_live:
                     raise self.Blocked(f"Sổ giữ chỗ chặn: {why_live}.")
 
@@ -408,25 +411,13 @@ class ActionsMixin:
         return None
 
     def structural_reason(self, cls: dict, *, held: str | None = None, option: dict | None = None) -> str | None:
-        raw = self.raw.get(cls["class_id"]) or cls.get("raw")
-        if adapter.is_parent_or_child(raw):
+        if adapter.is_parent_or_child(cls.get("raw")):
             return f"Lớp {cls['class_id']} có lớp con thực hành/bài tập; đường tự động không gửi."
         if not cls.get("parse_ok"):
             return f"Lịch của {cls['class_id']} không đọc được; đường tự động không coi đó là không trùng (bất biến 12)."
-        key = self.semester_key()
-        cls_empty = bool(cls.get("parse_ok")) and not (cls.get("slots") or [])
-        for r in self.store.registered(key):
-            if r["class_id"] in (cls["class_id"], held):
-                continue
-            if r.get("course_id") and r["course_id"] == cls["course_id"]:
-                return f"Đã đăng ký môn {cls['course_id']} ở lớp {r['class_id']}."
-            if cls_empty or (r.get("parse_ok") and not (r.get("slots") or [])):
-                continue
-            if not r.get("parse_ok"):
-                return f"Lịch của lớp đã đăng ký {r['class_id']} không đọc được; không chứng minh được không trùng."
-            weeks = schedule.overlap_weeks(cls["slots"], r["slots"])
-            if weeks:
-                return f"{cls['class_id']} trùng lịch với lớp đã đăng ký {r['class_id']} ({schedule.format_weeks(weeks)})."
+        conflicts = registration_conflicts(cls, self.store.registered(self.semester_key()), held)
+        if conflicts:
+            return conflicts[0]
         cr = self.class_credits(cls, option=option)
         if cr is None:
             return f"Không rõ số tín chỉ của {cls['class_id']}; đường tự động không tính là 0."
@@ -486,7 +477,7 @@ class ActionsMixin:
         return self.ineffective_count(item_id, class_id) > 0
 
     def auto_precheck_status(self, cls: dict) -> str:
-        res = self.check_exits_class(self.raw.get(cls["class_id"]) or cls.get("raw"))
+        res = self.check_exits_class(cls.get("raw"))
         if not isinstance(res, dict):
             return "error"
         if res.get(adapter.F_CHK_FULL) is True or adapter.classify_rejection(str(res.get(adapter.F_CHK_MESSAGE) or "")) == "full":

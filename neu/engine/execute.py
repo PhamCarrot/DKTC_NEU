@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 
+from neu import evidence
 from neu.auth import AuthLocked, AuthRejected
 from neu.mutations import classify_write_response, normalize_course_key
 from neu.portal import PortalAmbiguous, PortalNotAllowed, PortalNotSent
@@ -77,6 +78,9 @@ class WriteExecutor:
             if row.get("outcome") == "sent":
                 row["outcome"] = None
             rt.store.update_attempt(attempt_id, **row)
+            reply = attempt.pop("reply", None)
+            if reply is not None or attempt.get("fired_at"):
+                evidence.record_write(rt.store, attempt, reply)
             if attempt["outcome"] not in ("unconfirmed", "sent"):
                 rt.reservations.release(attempt_id)
         finally:
@@ -119,7 +123,7 @@ class WriteExecutor:
                 check_context()
                 token = session.token()
                 check_context()
-                allowed, reason = rt.gate.allows(action, semester)
+                allowed, reason = rt.gate.allows(action, semester, attempt["regist_type"] or "")
                 if not allowed:
                     raise Blocked(f"Cổng chưa cho phép lệnh ghi: {reason}")
                 if authorize:
@@ -136,7 +140,7 @@ class WriteExecutor:
                 return {"outcome": "blocked", "reason": f"Không lấy được token: {e}"}
             def check_ready() -> None:
                 check_context()
-                ok_now, why_now = rt.gate.allows(action, semester)
+                ok_now, why_now = rt.gate.allows(action, semester, attempt["regist_type"] or "")
                 if not ok_now:
                     raise Blocked(f"Cổng chưa cho phép lệnh ghi: {why_now}")
                 if authorize:
@@ -160,7 +164,9 @@ class WriteExecutor:
                     continue
                 return {"outcome": "blocked", "reason": f"Lệnh chưa rời máy: {e}"}
             except PortalAmbiguous as e:
+                attempt.pop("reply", None)
                 return {"outcome": "unconfirmed", "reason": f"Đã gửi nhưng không có phản hồi tin được ({e}). Đang đối soát."}
+            attempt["reply"] = resp
             if resp.status == 401 and not relogged:
                 relogged = True
                 session.auth.invalidate(token)

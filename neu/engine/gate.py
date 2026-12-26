@@ -85,6 +85,8 @@ class GateMixin:
                     self.watch.wake()
                 if self.gate_loop:
                     self.gate_loop.request_sync()
+                if definite_before in ("closed", "not_open_yet") and not any(t["class_count"] for t in self.catalog_types()):
+                    self.refresh_catalog_background()
         elif obs.get("flags_changed") and not obs.get("turn_rollover"):
             self.publish("gate", self.gate_state())
         if obs.get("turn_rollover"):

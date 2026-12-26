@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from neu import schedule
+from neu.engine.eligibility import class_details
 from neu.mutations import normalize_course_key
 from neu.store import new_id
 
@@ -223,25 +224,29 @@ class Decider:
                 continue
             if unknown_rank is not None and o["rank"] > unknown_rank and o["tried_after_unknown"]:
                 continue
-            cls = rt.find_class(o["class_id"], o["regist_type"])
-            raw = rt.raw.get(o["class_id"]) or (cls.get("raw") if cls else None)
-            if not cls or not raw:
+            if rt.gate.disabled_type_flag(o["regist_type"]):
                 has_viable = True
                 continue
-            reason = rt.structural_reason(cls, held=it["held_class_id"], option=o)
-            if reason:
-                first_reason = first_reason or reason
-                continue
-            has_viable = True
             with rt.lock:
+                cls = rt.find_class(o["class_id"], o["regist_type"])
+                if not cls or not cls.get("raw"):
+                    has_viable = True
+                    continue
+                reason = rt.structural_reason(cls, held=it["held_class_id"], option=o)
+                if reason:
+                    first_reason = first_reason or reason
+                    continue
+                has_viable = True
                 retry = rt._unknown_retries.get((it["id"], o["class_id"]))
+                sample = rt.seats.get(o["class_id"])
+                mark = rt.full_marks.get(o["class_id"])
+                credits = rt.class_credits(cls, option=o)
             if retry and time.time() < retry["next_at"]:
                 return None
             with self._lock:
                 if self._precheck_cooldowns.get(o["class_id"], 0) > time.monotonic():
                     continue
                 self._precheck_cooldowns.pop(o["class_id"], None)
-            sample = rt.seats.get(o["class_id"])
             fresh = self.sample_fresh(sample)
             if burst:
                 if not sample or time.time() - (sample.get("updated_at") or 0) > rt.loop_config["closed_refresh"] + 5:
@@ -250,11 +255,10 @@ class Decider:
                     continue
             elif not fresh or not sample["empty"] or sample["empty"] <= 0:
                 continue
-            mark = rt.full_marks.get(o["class_id"])
             if mark is not None and mark == (sample.get("empty"), sample.get("current")):
                 continue
-            return {"opt": o, "rank": o["rank"], "cls": cls, "raw": raw,
-                    "credits": rt.class_credits(cls, option=o),
+            return {"opt": o, "rank": o["rank"], "cls": cls, "raw": cls["raw"],
+                    "credits": credits,
                     "after_unknown": unknown_rank is not None and o["rank"] > unknown_rank}
         if self._options_exhausted(it["options"]):
             return {"exhausted": True}
@@ -305,6 +309,8 @@ class Decider:
                 used = rt.credits_used()
                 cap, _ = rt.effective_credit_cap(used=used)
                 current = selected["cls"]
+                if class_details(current) != class_details(cls) or selected["credits"] != pick["credits"]:
+                    raise rt.Blocked("Thông tin lớp vừa đổi. Cần chọn và giữ chỗ lại.")
                 blocked = rt.reservations.check(course=current["course_id"], credits=selected["credits"],
                                                 slots=current["slots"], parse_ok=bool(current["parse_ok"]),
                                                 used=used, cap=cap, ignore=attempt_id)

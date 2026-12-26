@@ -348,7 +348,8 @@ class Store:
             c.executemany(
                 "INSERT INTO classes(class_id, regist_type, semester_key, course_id, schedule_raw, slots, parse_ok,"
                 " professor, max, current, empty, raw, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT(class_id, regist_type, semester_key) DO UPDATE SET schedule_raw=excluded.schedule_raw,"
+                " ON CONFLICT(class_id, regist_type, semester_key) DO UPDATE SET course_id=excluded.course_id,"
+                " schedule_raw=excluded.schedule_raw,"
                 " slots=excluded.slots, parse_ok=excluded.parse_ok, professor=excluded.professor, max=excluded.max,"
                 " current=excluded.current, empty=excluded.empty, raw=excluded.raw, updated_at=excluded.updated_at",
                 [(x["class_id"], x["regist_type"], semester_key, x["course_id"], x.get("schedule_raw"),
@@ -439,22 +440,24 @@ class Store:
               1 if o.get("tried_after_unknown") else 0) for rank, o in enumerate(options)])
 
     def replace_options(self, item_id: str, options: list[dict]) -> None:
-        with self.tx() as c:
-            self._write_options(c, item_id, options)
-            c.execute("UPDATE plan_items SET updated_at=? WHERE id=?", (time.time(), item_id))
+        self.update_item(item_id, options=options)
 
     ITEM_FIELDS = frozenset({"position", "mode", "upgrade_same", "upgrade_cross", "state", "stop_reason",
                              "held_class_id", "held_rank", "semester_key"})
 
-    def update_item(self, item_id: str, **fields) -> None:
+    def update_item(self, item_id: str, *, options: list[dict] | None = None, **fields) -> None:
         bad = set(fields) - self.ITEM_FIELDS
         if bad:
             raise ValueError(f"cột không hợp lệ: {bad}")
-        if not fields:
+        if not fields and options is None:
             return
+        fields["updated_at"] = time.time()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = [(1 if v else 0) if k in BOOL_COLS else v for k, v in fields.items()]
-        self.execute(f"UPDATE plan_items SET {cols}, updated_at=? WHERE id=?", (*vals, time.time(), item_id))
+        with self.tx() as c:
+            if options is not None:
+                self._write_options(c, item_id, options)
+            c.execute(f"UPDATE plan_items SET {cols} WHERE id=?", (*vals, item_id))
 
     def update_option(self, item_id: str, rank: int, **fields) -> None:
         allowed = {"stopped_reason", "tried_after_unknown"}

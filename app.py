@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--api-base", default=adapter.PORTAL_API_BASE,
                     help="URL API đích. Mặc định là cổng tín chỉ NEU.")
     ap.add_argument("--secret-store", choices=("keyring", "memory"), default="keyring",
-                    help="memory: không đọc/ghi Windows Credential Manager (thử với simulator, test)")
+                    help="memory: không đọc/ghi Windows Credential Manager")
     ap.add_argument("--read-only", action="store_true",
                     help="chỉ đọc quota, danh mục, ghế và lớp đã đăng ký; không gửi lệnh ghi nào tới portal")
     args = ap.parse_args(argv)

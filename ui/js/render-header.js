@@ -158,7 +158,15 @@ export function renderAlerts(m) {
       <div class="alert-row-actions">${alertActions(a, m)}</div>
     </div>`);
   }
-  const count = (m.s.alerts || []).length;
+  const armed = m.readOnly && m.s.settings?.auto_register_enabled;
+  if (armed) {
+    rows.push(`
+    <div class="alert-row callout yellow" role="status">
+      <div class="alert-row-text"><strong>Hồ sơ đang lưu Tự đăng ký BẬT</strong><span class="alert-msg">Phiên chỉ đọc không gửi lệnh. Khi mở lại với quyền ghi, bot có thể tự gửi.</span></div>
+      <div class="alert-row-actions"><button type="button" class="btn xs" data-act="disable-auto">Tắt tự đăng ký đã lưu</button></div>
+    </div>`);
+  }
+  const count = (m.s.alerts || []).length + (armed ? 1 : 0);
   const expanded = !!m.ui?.alertsExpanded;
   const more = rows.length > 1
     ? `<div class="alerts-foot"><button type="button" class="alerts-more" data-act="toggle-alerts" aria-expanded="${expanded}">${expanded ? "Thu gọn cảnh báo" : `Còn ${rows.length - 1} cảnh báo · Mở rộng`}</button></div>`

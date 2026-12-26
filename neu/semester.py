@@ -13,6 +13,7 @@ QUOTA_MAX_AGE = 10.0
 FLAG_REGIST = ("RegistAble", "IsInsert")
 FLAG_REMOVE = ("RegistAble", "IsDelete")
 FLAG_TRANSFER = ("RegistAble", "IsTranfer")
+TYPE_FLAGS = {t["code"]: t["map_id"] for t in adapter.REGIST_TYPES}
 QUOTA_FLAGS = (*FLAG_REGIST, "IsDelete", "IsTranfer", "isChanDSSVDK")
 
 
@@ -194,7 +195,14 @@ class GateTracker:
                 "allow": st["allow"],
             }
 
-    def allows(self, action: str, plan_semester: str | None) -> tuple[bool, str]:
+    def disabled_type_flag(self, regist_type: str) -> str | None:
+        flag = TYPE_FLAGS.get((regist_type or adapter.DEFAULT_REGIST_TYPE).strip().upper())
+        with self._lock:
+            if flag and self.last_kind == "live" and _explicit_false(self.last_payload, (flag,)):
+                return flag
+            return None
+
+    def allows(self, action: str, plan_semester: str | None, regist_type: str | None = None) -> tuple[bool, str]:
         now = self._clock()
         with self._lock:
             st = self._status(plan_semester, now)
@@ -204,4 +212,8 @@ class GateTracker:
                     return False, "Đợt hiện tại tắt quyền hủy lớp (IsDelete=false)."
                 if action == "transfer":
                     return False, "Đợt hiện tại tắt quyền chuyển nhóm (IsTranfer=false)."
+            if allowed and action in ("regist", "transfer") and regist_type is not None:
+                flag = self.disabled_type_flag(regist_type)
+                if flag:
+                    return False, f"Đợt hiện tại tắt loại đăng ký {regist_type or adapter.DEFAULT_REGIST_TYPE} ({flag}=false)."
             return allowed, st["reason"]

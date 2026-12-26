@@ -12,9 +12,9 @@ import {
   toast,
 } from "./store.js";
 import { announce, requestBrowserPermission, unlockAudio } from "./notifications.js";
-import { buildModel, dropBlock, registerBlock, shortCid, swapBlock, swapNeedsWarning, swapTarget, validateCreditSchedule } from "./model.js";
+import { buildModel, dropBlock, registerBlock, registrationContext, shortCid, swapBlock, swapNeedsWarning, swapTarget, validateCreditSchedule } from "./model.js";
 
-export function createActions({ api, resync, invalidate }) {
+export function createActions({ api, resync, refreshLog, invalidate, updateSearch }) {
   const ui = store.ui;
   const $ = (id) => document.getElementById(id);
 
@@ -29,6 +29,7 @@ export function createActions({ api, resync, invalidate }) {
     try {
       return await fn();
     } catch (err) {
+      if (err.code === "stale_options" || err.code === "stale_settings") await resync();
       toast("danger", err.message || String(err));
       invalidate();
       return undefined;
@@ -44,11 +45,10 @@ export function createActions({ api, resync, invalidate }) {
   let typingTimer = null;
   const renderSoon = () => {
     clearTimeout(typingTimer);
-    typingTimer = setTimeout(requestRender, 120);
+    typingTimer = setTimeout(updateSearch, 120);
   };
   const itemById = (id) => (store.server?.plan || []).find((i) => i.id === id) || null;
   const classById = (cid) => model().classById.get(cid) || null;
-  let logRequest = 0;
 
   function firstSlot(item) {
     const cls = item && classById(item.options[0]?.class_id);
@@ -84,12 +84,20 @@ export function createActions({ api, resync, invalidate }) {
     reorderItems(ids);
   }
 
+  function expectedAuto() {
+    return { expected_auto_register_enabled: store.server.capabilities?.read_only
+      ? !!store.server.settings.auto_register_enabled : $("master-switch")?.getAttribute("aria-pressed") === "true" };
+  }
+
   function setOptions(item, classIds, message, action = null) {
     const byId = new Map(item.options.map((o) => [o.class_id, o]));
     const ref = (cid) => ({ class_id: cid, regist_type: byId.get(cid)?.regist_type || classById(cid)?.regist_type });
     const [primary, ...backups] = classIds;
     return run(async () => {
-      await api.patchPlanItem(item.id, { primary: ref(primary), backups: backups.map(ref) });
+      await api.patchPlanItem(item.id, {
+        primary: ref(primary), backups: backups.map(ref),
+        expected_options: item.options.map((o) => o.class_id), ...expectedAuto(),
+      });
       if (message) toast("ok", message, action ? 8000 : undefined, action);
     });
   }
@@ -111,19 +119,31 @@ export function createActions({ api, resync, invalidate }) {
   function addBackup(itemId, classId) {
     const item = itemById(itemId);
     if (!item) return;
-    setOptions(item, [...item.options.map((o) => o.class_id), classId], `Đã thêm ${shortCid(classId)} làm DP${item.options.length} cho mục #${item.position + 1}. Chưa gửi gì tới portal.`);
+    run(async () => {
+      const result = await api.patchPlanItem(item.id, {
+        append_backup: { class_id: classId, regist_type: classById(classId)?.regist_type }, ...expectedAuto(),
+      });
+      const rank = result.item.options.find((o) => o.class_id === classId)?.rank;
+      toast("ok", `Đã thêm ${shortCid(classId)} làm DP${rank} cho mục #${result.item.position + 1}.`);
+    });
   }
 
   async function openRegister(classId, itemId) {
     const m = model();
     const cls = m.classById.get(classId);
     if (!cls || m.regSet.has(classId) || registerBlock(m, cls)) return;
-    const md = { kind: "register", classId, cls, itemId: itemId || null, phase: "checking" };
+    const md = { kind: "register", classId, cls, itemId: itemId || null, phase: "checking", context: registrationContext(m, cls) };
     ui.modal = md;
     requestRender();
     try {
       md.pre = await api.precheck({ class_id: classId, regist_type: cls.regist_type });
       md.phase = "ready";
+      setTimeout(() => {
+        if (ui.modal === md && md.phase === "ready") {
+          md.phase = "stale";
+          requestRender();
+        }
+      }, 30000);
     } catch (err) {
       md.phase = "error";
       md.errorStage = "precheck";
@@ -137,7 +157,7 @@ export function createActions({ api, resync, invalidate }) {
     if (!md || md.kind !== "register" || md.phase !== "ready" || (md.pre?.local_check?.credit_exceeded || md.pre?.local_check?.credit_unknown)) return;
     const m = model();
     const cls = m.classById.get(md.classId);
-    if (!cls || m.regSet.has(md.classId) || registerBlock(m, cls)) return;
+    if (!cls || m.regSet.has(md.classId) || registerBlock(m, cls) || registrationContext(m, cls) !== md.context) return;
     md.phase = "sending";
     requestRender();
     try {
@@ -299,22 +319,7 @@ export function createActions({ api, resync, invalidate }) {
       ui.modal = null;
       ui.picker = ui.tab === "plan" ? ui.picker : null;
       if (!ui.picker) ui.previewClassId = null;
-      const revision = ++logRequest;
-      const snapshot = store.server;
-      if (ui.tab === "log") {
-        const before = store.attempts;
-        api.getAttempts().then((r) => {
-          if (revision !== logRequest || snapshot !== store.server) return;
-          const incoming = new Map(r.attempts.map((a) => [a.attempt_id, a]));
-          for (const attempt of store.attempts) {
-            if (!before.includes(attempt)) incoming.set(attempt.attempt_id, attempt);
-          }
-          store.attempts = [...incoming.values()];
-          requestRender();
-        }).catch((err) => {
-          if (revision === logRequest && snapshot === store.server) toast("danger", err.message);
-        });
-      }
+      refreshLog();
       requestRender();
     },
     "set-theme"(el) {
@@ -329,13 +334,16 @@ export function createActions({ api, resync, invalidate }) {
       localStorage.setItem(THEME_KEY, ui.theme);
       requestRender();
     },
+    "disable-auto"() {
+      run(async () => {
+        await api.patchSettings({ auto_register_enabled: false });
+        toast("ok", "Đã tắt tự đăng ký. Bot vẫn canh và báo, không gửi lệnh tự động.");
+      });
+    },
     "toggle-auto"() {
       if (store.server.capabilities?.read_only) return;
       if (store.server.settings?.auto_register_enabled) {
-        run(async () => {
-          await api.patchSettings({ auto_register_enabled: false });
-          toast("ok", "Đã tắt tự đăng ký. Bot vẫn canh và báo, không gửi lệnh tự động.");
-        });
+        ACTIONS["disable-auto"]();
       } else {
         ui.modal = { kind: "auto-on" };
         requestRender();
@@ -533,7 +541,7 @@ export function createActions({ api, resync, invalidate }) {
     "set-mode"(el) {
       const mode = el.dataset.mode;
       run(async () => {
-        await api.patchPlanItem(el.dataset.item, { mode });
+        await api.patchPlanItem(el.dataset.item, { mode, ...expectedAuto() });
         if (mode === "notify") toast("ok", "Mục chuyển sang Chỉ báo: bot canh và báo, không gửi lệnh.");
       });
     },
@@ -561,9 +569,9 @@ export function createActions({ api, resync, invalidate }) {
       const cid = el.dataset.class;
       const cls = classById(cid);
       run(async () => {
-        const res = await api.addPlanItem({ class_id: cid, regist_type: cls?.regist_type });
+        const res = await api.addPlanItem({ class_id: cid, regist_type: cls?.regist_type, ...expectedAuto() });
         const item = res.item;
-        toast("ok", `Đã thêm mục #${item.position + 1}: ${cls?.course_name || cid}. Chưa gửi gì tới portal.`);
+        toast("ok", `Đã thêm mục #${item.position + 1}: ${cls?.course_name || cid}.`);
         ui.selectedItemId = item.id;
         ui.scrollToItem = item.id;
         ui.picker = null;
@@ -574,6 +582,10 @@ export function createActions({ api, resync, invalidate }) {
     "add-backup-for"(el) { addBackup(el.dataset.item, el.dataset.class); },
     register(el) { openRegister(el.dataset.class, el.dataset.item); },
     "register-send"() { sendRegister(); },
+    "register-recheck"() {
+      const md = ui.modal;
+      if (md?.kind === "register") openRegister(md.classId, md.itemId);
+    },
     drop(el) { openDrop(el.dataset.class, el.dataset.item); },
     "drop-send"() { sendDrop(); },
     swap(el) { openSwap(el.dataset.class, el.dataset.item); },

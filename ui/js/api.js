@@ -20,7 +20,7 @@ export function readMutationToken() {
 }
 
 /** Server-sent events that the UI consumes. See docs/API.md. */
-const SSE_EVENTS = ["seat", "seat_batch", "attempt", "plan", "gate", "health", "credits", "registered", "alert", "catalog", "session", "stream_gap"];
+const SSE_EVENTS = ["seat", "seat_batch", "attempt", "plan", "gate", "health", "credits", "registered", "alert", "catalog", "session", "settings", "stream_gap"];
 
 /**
  * HTTP and EventSource adapter for Flask (docs/API.md).
@@ -174,11 +174,7 @@ export class HttpApi {
 
   // --- Log, settings, notify -------------------------------------------------
   getAttempts() { return this._req("GET", "/api/attempts"); }
-  async patchSettings(patch) {
-    const res = await this._req("PATCH", "/api/settings", patch);
-    this._dispatch({ id: null, type: "settings", data: res.settings });
-    return res;
-  }
+  patchSettings(patch) { return this._req("PATCH", "/api/settings", patch); }
   setCreditSchedule(body) { return this._req("PUT", "/api/credit-schedule", body); }
   clearCreditSchedule() { return this._req("DELETE", "/api/credit-schedule"); }
   testNotify() { return this._req("POST", "/api/notify/test"); }

@@ -54,6 +54,13 @@ export const store = {
   },
 };
 
+let classIndex = { list: null, byId: new Map() };
+
+export function classesById() {
+  if (classIndex.list !== store.classes) classIndex = { list: store.classes, byId: new Map(store.classes.map((c) => [c.class_id, c])) };
+  return classIndex.byId;
+}
+
 let renderFn = null;
 let scheduled = false;
 let suspended = 0;

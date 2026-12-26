@@ -12,6 +12,7 @@ import {
   h,
   isConflictFree,
   registerBlock,
+  registrationContext,
   scheduleText,
   seatMeta,
   semesterKeyLabel,
@@ -83,14 +84,15 @@ function pickerRow(m, cls, p, forItem) {
     ${conf.length || cls.is_parent_child ? `<div class="cell-notes">${parentChildNote(cls)}${conf.map((c) => `<span class="opt-note ${c.tone}">${h(c.label)}</span>`).join("")}</div>` : ""}
     <div class="picker-actions">
       <span class="action-sep"><span class="group-label">Kế hoạch</span>${plan}</span>
-      <span class="action-sep"><span class="group-label">Gửi thật</span>${registerButton(m, cls, { itemId: ref?.item.id })}</span>
+      <span class="action-sep"><span class="group-label">Gửi thật</span>${registerButton(m, cls, { itemId: ref?.item.id, conflicts: forItem ? undefined : conf })}</span>
     </div>
   </div>`;
 }
 
-export function renderDrawer(m) {
+const courseNames = new Intl.Collator("vi");
+
+export function pickerResults(m) {
   const p = m.ui.picker;
-  if (!p) return "";
   const forItem = p.forItemId ? m.itemById(p.forItemId) : null;
   const q = (p.query || "").trim().toLowerCase();
   let list = pickerCandidates(m, p);
@@ -101,8 +103,18 @@ export function renderDrawer(m) {
     if (q && !`${c.class_id} ${c.course_name} ${c.professor}`.toLowerCase().includes(q)) return false;
     return true;
   });
-  list.sort((a, b) => (a.course_name || "").localeCompare(b.course_name || "", "vi") || a.class_id.localeCompare(b.class_id));
+  list.sort((a, b) => courseNames.compare(a.course_name || "", b.course_name || "") || a.class_id.localeCompare(b.class_id));
 
+  const rows = list.slice(0, p.limit || ROW_LIMIT);
+  const renderRow = (c) => pickerRow(m, c, p, forItem);
+  const more = moreButton("picker-more", rows.length, list.length);
+  return { rows, more, renderRow, total, forItem, query: p.query || "" };
+}
+
+export function renderDrawer(m, results) {
+  const p = m.ui.picker;
+  if (!p) return "";
+  const { rows, more, renderRow, total, forItem } = results || pickerResults(m);
   const title =
     p.mode === "slot"
       ? `${dayLabel(p.day)} · tiết ${p.period}${p.periodEnd > p.period ? `–${p.periodEnd}` : PERIOD_TIMES[p.period] ? ` (${PERIOD_TIMES[p.period]})` : ""}`
@@ -152,12 +164,13 @@ export function renderDrawer(m) {
           ${modes.map(([k, label]) => `<button type="button" class="${p.mode === k ? "active" : ""}" data-act="picker-mode" data-mode="${k}" aria-pressed="${p.mode === k}">${h(label)}</button>`).join("")}
         </div>
         <label class="sr-only" for="picker-q">Tìm lớp</label>
-        <input id="picker-q" class="input sm" type="search" placeholder="Tìm mã lớp, môn, giảng viên" value="${h(p.query || "")}" data-input="picker-query">
+        <input id="picker-q" class="input sm" type="search" placeholder="Tìm mã lớp, môn, giảng viên" value="${results ? "" : h(p.query || "")}" data-input="picker-query">
         <label class="toggle-inline"><input type="checkbox" id="picker-seats" data-change="picker-seats"${p.onlySeats ? " checked" : ""}> Còn ghế</label>
         <label class="toggle-inline"><input type="checkbox" id="picker-noconf" data-change="picker-noconf"${p.hideConflicts ? " checked" : ""}> Không trùng lịch</label>
       </div>
       <div class="drawer-body" data-scroll-key="drawer">
-        ${list.length ? `${list.slice(0, p.limit || ROW_LIMIT).map((c) => pickerRow(m, c, p, forItem)).join("")}${list.length > (p.limit || ROW_LIMIT) ? moreButton("picker-more", Math.min(list.length, p.limit || ROW_LIMIT), list.length) : ""}` : `<p class="section-empty">${total ? "Không có lớp nào khớp bộ lọc." : "Không có lớp nào học vào ca này."}</p>`}
+        ${rows.length || results ? `<div data-results>${results ? "" : rows.map(renderRow).join("")}</div><div data-more>${results ? "" : more}</div>` : ""}
+        ${!rows.length || results ? `<p class="section-empty" data-empty-results>${total ? "Không có lớp nào khớp bộ lọc." : "Không có lớp nào học vào ca này."}</p>` : ""}
       </div>
     </aside>
   </div>`;
@@ -212,6 +225,12 @@ function registerModal(m, md) {
     box = `<div class="precheck-box" role="status"><strong>Đang hỏi server…</strong><span>Chỉ đọc, chưa gửi gì.</span></div>`;
   } else if (md.phase === "error") {
     box = `<div class="precheck-box danger" role="alert"><strong>${md.errorStage === "write" ? "Không nhận được kết quả đăng ký" : "Không hỏi được server"}</strong><span>${h(md.error)}</span></div>`;
+  } else if (md.phase === "stale" || (md.phase === "ready" && md.context !== registrationContext(m, m.classById.get(md.classId)))) {
+    box = `<div class="precheck-box warn" role="status"><strong>Cần kiểm tra lại</strong>
+      <span>Thông tin đăng ký đã thay đổi hoặc lần kiểm tra trước đã hết hạn. Chưa gửi lệnh.</span></div>`;
+    if (!m.regSet.has(md.classId) && m.classById.has(md.classId) && !registerBlock(m, cls)) {
+      foot += `<button type="button" class="btn primary" data-act="register-recheck">Kiểm tra lại</button>`;
+    }
   } else if (md.phase === "ready" || md.phase === "sending") {
     const pre = md.pre;
     const lines = [];
@@ -220,7 +239,7 @@ function registerModal(m, md) {
     if (!pre.gate_open) lines.push(`Cổng chưa cho phép lệnh ghi: ${pre.gate_reason}`);
     if (sc.message) lines.push(`Server: ${sc.message}`);
     if (sc.is_full && !/hết chỗ|đủ sĩ số|đủ số lượng/i.test(sc.message || "")) lines.push("Server: lớp đã hết chỗ.");
-    if (!sc.is_conflict) for (const c of lc.conflicts || []) lines.push(`Kiểm tra cục bộ: trùng lịch với ${c}`);
+    for (const c of lc.conflicts || []) lines.push(`Kiểm tra cục bộ: ${c}`);
     if (!lc.parse_ok) lines.push("Lịch lớp này không đọc được, không kiểm được trùng lịch.");
     if (lc.is_parent_child) lines.push("Lớp có lớp con thực hành/bài tập; app chặn gửi cả tay lẫn tự động.");
     if (lc.credit_note) lines.push(`Tín chỉ: ${lc.credit_note}${lc.credit_exceeded ? " (vượt trần, không thể gửi)" : ""}`);

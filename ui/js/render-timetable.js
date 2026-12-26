@@ -221,47 +221,17 @@ export function weekOptions(classes) {
   return [...weeks].sort((a, b) => a - b);
 }
 
-export function renderTimetable(m) {
-  const { ui, store } = m;
+const colOf = new Map(DAYS.map((d, i) => [d.id, i + 2]));
+
+export function renderTimetableLayer(m) {
+  const { ui } = m;
   const week = ui.week;
   const { blocks, hidden, focus } = collectBlocks(m);
   const pieces = toPieces(blocks, week);
   markConflicts(pieces);
   const lanes = clustersByDay(pieces);
 
-  const busyDays = new Set();
-  for (const c of [...store.classes, ...m.registered]) {
-    for (const s of c.slots || []) {
-      if (!slotOutOfRange(s)) busyDays.add(s.day);
-    }
-  }
-  const colOf = new Map(DAYS.map((d, i) => [d.id, i + 2]));
-  const cols = DAYS.map((d) => (busyDays.has(d.id) ? "minmax(84px, 1fr)" : "minmax(34px, 0.3fr)")).join(" ");
-
-  const head = [`<div class="tt-corner">Tiết</div>`]
-    .concat(
-      DAYS.map(
-        (d) => `<div class="tt-day-head${busyDays.has(d.id) ? "" : " is-empty"}" style="grid-column:${colOf.get(d.id)}"${busyDays.has(d.id) ? "" : ` title="Không có lớp nào vào ${h(d.label)}"`}>${h(busyDays.has(d.id) ? d.label : d.short)}</div>`,
-      ),
-    )
-    .join("");
-
   const sel = ui.picker?.mode === "slot" ? ui.picker : null;
-  const cells = [];
-  for (const p of PERIODS) {
-    const brk = SESSION_BREAKS.has(p) ? " session-break" : "";
-    const t = PERIOD_SCHEDULE[p];
-    cells.push(
-      `<div class="tt-period${brk}" style="grid-row:${p + 1}" title="Tiết ${p} · ${h(t.start)}–${h(t.end)}"><span class="tt-p-num">${p}</span><small>${h(t.start)}</small><small>${h(t.end)}</small></div>`,
-    );
-    for (const d of DAYS) {
-      const first = p === 1 && d.id === 2;
-      cells.push(
-        `<button type="button" class="tt-cell${brk}${busyDays.has(d.id) ? "" : " is-empty-day"}" style="grid-column:${colOf.get(d.id)};grid-row:${p + 1}" data-act="open-slot" data-day="${d.id}" data-period="${p}" tabindex="${first ? 0 : -1}" aria-label="${h(d.label)}, tiết ${p} (${h(t.start)}–${h(t.end)}): xem các lớp học vào ca này"></button>`,
-      );
-    }
-  }
-
   const hiddenByCell = new Map();
   for (const pc of toPieces(hidden, week)) {
     const key = `${pc.day}:${pc.p0}`;
@@ -305,7 +275,10 @@ export function renderTimetable(m) {
   }
 
   const pop = { key: ui.ttPop, lines: null };
-  const laneMarkup = lanes.map((l) => laneHtml(l, colOf.get(l.day), m, focus, pop)).join("");
+  const columns = new Map(DAYS.map(({ id }) => [id, ""]));
+  for (const lane of lanes) {
+    columns.set(lane.day, columns.get(lane.day) + laneHtml(lane, colOf.get(lane.day), m, focus, pop));
+  }
   const popHtml = pop.lines
     ? `<div id="tt-pop" class="tt-pop" role="tooltip">${pop.lines.map((line) => `<span>${h(line)}</span>`).join("")}</div>`
     : "";
@@ -317,13 +290,55 @@ export function renderTimetable(m) {
     for (let p = lane.lo; p <= lane.hi; p++) rowMin[p - 1] = Math.max(rowMin[p - 1], per);
   }
 
+  const focusItem = focus ? m.itemById(focus) : null;
+  return {
+    columns,
+    overlays: marks.join("") + selHtml + previewHtml + popHtml,
+    rows: `28px ${rowMin.map((v) => `minmax(${v}px, 1fr)`).join(" ")}`,
+    showMarker: hidden.length > 0 && !ui.showAllBackups,
+    title: focusItem && !ui.showAllBackups ? `Đang hiện dự phòng của mục #${focusItem.position + 1}` : "Rê chuột lên một mục để hiện dự phòng của mục đó",
+  };
+}
+
+export function renderTimetable(m, layer = renderTimetableLayer(m)) {
+  const { ui, store } = m;
+  const week = ui.week;
+  const busyDays = new Set();
+  for (const c of [...store.classes, ...m.registered]) {
+    for (const s of c.slots || []) {
+      if (!slotOutOfRange(s)) busyDays.add(s.day);
+    }
+  }
+  const cols = DAYS.map((d) => (busyDays.has(d.id) ? "minmax(84px, 1fr)" : "minmax(34px, 0.3fr)")).join(" ");
+
+  const head = [`<div class="tt-corner">Tiết</div>`]
+    .concat(
+      DAYS.map(
+        (d) => `<div class="tt-day-head${busyDays.has(d.id) ? "" : " is-empty"}" style="grid-column:${colOf.get(d.id)}"${busyDays.has(d.id) ? "" : ` title="Không có lớp nào vào ${h(d.label)}"`}>${h(busyDays.has(d.id) ? d.label : d.short)}</div>`,
+      ),
+    )
+    .join("");
+
+  const cells = [];
+  for (const p of PERIODS) {
+    const brk = SESSION_BREAKS.has(p) ? " session-break" : "";
+    const t = PERIOD_SCHEDULE[p];
+    cells.push(
+      `<div class="tt-period${brk}" style="grid-row:${p + 1}" title="Tiết ${p} · ${h(t.start)}–${h(t.end)}"><span class="tt-p-num">${p}</span><small>${h(t.start)}</small><small>${h(t.end)}</small></div>`,
+    );
+    for (const d of DAYS) {
+      const first = p === 1 && d.id === 2;
+      cells.push(
+        `<button type="button" class="tt-cell${brk}${busyDays.has(d.id) ? "" : " is-empty-day"}" style="grid-column:${colOf.get(d.id)};grid-row:${p + 1}" data-act="open-slot" data-day="${d.id}" data-period="${p}" tabindex="${first ? 0 : -1}" aria-label="${h(d.label)}, tiết ${p} (${h(t.start)}–${h(t.end)}): xem các lớp học vào ca này"></button>`,
+      );
+    }
+  }
+
   const allKnown = [...m.classById.values()];
   const weeks = weekOptions(allKnown);
   const unparsed = allKnown.filter((c) => !c.parse_ok);
   const outside = allKnown.filter((c) => c.parse_ok && (c.slots || []).some(slotOutOfRange));
   const gdtcUnknown = allKnown.filter((c) => c.parse_ok && (c.slots || []).some((s) => gdtcShiftForSlot(c, s)?.known === false));
-  const anyHidden = hidden.length > 0;
-  const focusItem = focus ? m.itemById(focus) : null;
 
   const countButton = (items, cls, title, heading, act) => {
     if (!items.length) return "";
@@ -345,7 +360,7 @@ export function renderTimetable(m) {
       <span class="legend-item"><span class="swatch held"></span>Giữ DP</span>
       <span class="legend-item"><span class="swatch backup"></span>Dự phòng</span>
       <span class="legend-item"><span class="swatch conflict"></span>Trùng tuần</span>
-      ${anyHidden && !ui.showAllBackups ? `<span class="legend-item" title="Ô có lớp dự phòng đang ẩn"><span class="swatch corner"></span>DP ẩn</span>` : ""}
+      <span class="legend-item" data-dp-marker${layer.showMarker ? "" : " hidden"} title="Ô có lớp dự phòng đang ẩn"><span class="swatch corner"></span>DP ẩn</span>
     </div>`;
 
   return `
@@ -357,12 +372,14 @@ export function renderTimetable(m) {
         <option value="all"${week === "all" ? " selected" : ""}>Mọi tuần</option>
         ${weeks.map((w) => `<option value="${w}"${week === w ? " selected" : ""}>Tuần ${w}</option>`).join("")}
       </select>
-      <label class="toggle-inline" title="${focusItem && !ui.showAllBackups ? `Đang hiện dự phòng của mục #${focusItem.position + 1}` : "Rê chuột lên một mục để hiện dự phòng của mục đó"}"><input type="checkbox" id="show-all-dp" data-change="toggle-backups"${ui.showAllBackups ? " checked" : ""}> Hiện mọi dự phòng</label>
+      <label class="toggle-inline" title="${h(layer.title || "")}"><input type="checkbox" id="show-all-dp" data-change="toggle-backups"${ui.showAllBackups ? " checked" : ""}> Hiện mọi dự phòng</label>
     </div>
   </div>
   <div class="grid-scroll" data-scroll-key="grid">
-    <div class="tt-grid" style="grid-template-columns:52px ${cols};grid-template-rows:28px ${rowMin.map((v) => `minmax(${v}px, 1fr)`).join(" ")}">
-      ${head}${cells.join("")}${laneMarkup}${marks.join("")}${selHtml}${previewHtml}${popHtml}
+    <div class="tt-grid" style="grid-template-columns:52px ${cols};grid-template-rows:${layer.rows || ""}">
+      ${head}${cells.join("")}
+      ${DAYS.map(({ id }) => `<div class="tt-layer" data-tt-day="${id}">${layer.columns?.get(id) || ""}</div>`).join("")}
+      <div class="tt-layer" data-tt-overlays>${layer.overlays || ""}</div>
     </div>
   </div>
   <div class="grid-foot${counts.length ? " has-counts" : ""}">

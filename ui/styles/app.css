@@ -1046,6 +1046,10 @@ button {
   overflow: auto;
 }
 
+.tt-layer {
+  display: contents;
+}
+
 .tt-grid {
   position: relative;
   display: grid;
@@ -2621,6 +2625,11 @@ button {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+}
+
+.incremental-results .picker-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 
 .picker-item {

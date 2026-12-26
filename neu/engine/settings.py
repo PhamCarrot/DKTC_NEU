@@ -77,22 +77,34 @@ class SettingsMixin:
             else:
                 raise ApiError(400, "invalid_setting", f"Cài đặt không hỗ trợ: {k}.")
         key_of = {"telegram_bot_token": TELEGRAM_TOKEN_KEY, "discord_webhook_url": DISCORD_WEBHOOK_KEY}
-        for k, v in secrets.items():
-            try:
-                if v is None:
-                    self.secrets.delete(key_of[k])
-                else:
-                    self.secrets.set(key_of[k], v)
-            except Exception as e:
-                raise ApiError(500, "secret_store_failed", f"Không lưu được vào Windows Credential Manager ({type(e).__name__}).") from e
-        for k, v in updates.items():
-            self.store.set_setting(k, v)
-        if "max_req_per_sec" in updates:
-            self.budget.set_hard_cap(updates["max_req_per_sec"])
-        self.notifier.refresh_configuration()
+        with self._settings_lock:
+            for k, v in secrets.items():
+                try:
+                    if v is None:
+                        self.secrets.delete(key_of[k])
+                    else:
+                        self.secrets.set(key_of[k], v)
+                except Exception as e:
+                    raise ApiError(500, "secret_store_failed", f"Không lưu được vào Windows Credential Manager ({type(e).__name__}).") from e
+            for k, v in updates.items():
+                self.store.set_setting(k, v)
+            if "max_req_per_sec" in updates:
+                self.budget.set_hard_cap(updates["max_req_per_sec"])
+            self.notifier.refresh_configuration()
+            settings = self.settings_view()
+            self.publish("settings", settings)
         self.on_settings_changed(updates)
         self.publish("credits", self.credits_view())
-        return self.settings_view()
+        return settings
+
+    def _check_expected_auto(self, body: dict) -> None:
+        if "expected_auto_register_enabled" not in body:
+            return
+        expected = body["expected_auto_register_enabled"]
+        if not isinstance(expected, bool):
+            raise ApiError(400, "invalid_body", "Trạng thái Tự đăng ký phải là true/false.")
+        if expected != self.setting("auto_register_enabled"):
+            raise ApiError(409, "stale_settings", "Tự đăng ký vừa thay đổi. Hãy kiểm tra công tắc rồi thử lại.")
 
     def on_settings_changed(self, updates: dict) -> None:
         self.decider.kick()

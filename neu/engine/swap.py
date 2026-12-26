@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 
-from neu import adapter, schedule
+from neu import adapter, evidence, schedule
 from neu.engine.budget import PRIO_READBACK
 from neu.engine.swap_reconcile import SwapReconciliation
 from neu.store import new_id
@@ -68,7 +68,7 @@ class SwapRunner(SwapReconciliation):
         if removing and not adapter.row_allows(rm_obj, adapter.F_ROW_DELETE):
             return f"Dòng {held['class_id']} không còn cho phép hủy (IsDelete=false hoặc thiếu dòng)."
         for action in (("remove", "regist") if removing else ("regist",)):
-            ok, why = rt.gate.allows(action, key)
+            ok, why = rt.gate.allows(action, key, target.get("regist_type") or "")
             if not ok:
                 return f"Cổng chưa cho phép {'hủy' if action == 'remove' else 'đăng ký'}: {why}"
         used = rt.credits_used()
@@ -324,6 +324,9 @@ class SwapRunner(SwapReconciliation):
                 with rt.lock:
                     check_ready()
                     if removing:
+                        ok, why = rt.gate.allows("regist", rt.semester_key(), target.get("regist_type") or "")
+                        if not ok:
+                            raise rt.Blocked(why)
                         row = self._remove_obj(held["class_id"])
                         if not adapter.row_allows(row, adapter.F_ROW_DELETE) or adapter.is_parent_or_child(row):
                             raise rt.Blocked("Dòng đã đăng ký không còn cho phép hủy (IsDelete=false hoặc thiếu dòng).")
@@ -381,6 +384,7 @@ class SwapRunner(SwapReconciliation):
             fields = {"outcome": "unconfirmed", "reason": "Đọc lại chưa xác nhận lớp cũ đã rời đúng đợt đổi lớp."}
         fields["outcome_at"] = time.time()
         rt.store.update_attempt(rm["attempt_id"], **fields)
+        evidence.record_settled(rt.store, rm, fields["outcome"], "readback")
         rm.update(fields)
         rt.publish("attempt", rt.attempt_view(rm))
 
@@ -421,7 +425,7 @@ class SwapRunner(SwapReconciliation):
             if not target or adapter.is_parent_or_child(rt.raw.get(o["class_id"]) or target.get("raw")):
                 continue
             if same:
-                ok, _ = rt.gate.allows("transfer", rt.semester_key())
+                ok, _ = rt.gate.allows("transfer", rt.semester_key(), o["regist_type"])
                 row = self._remove_obj(held["class_id"])
                 if not ok or row is None or not adapter.row_allows(row, adapter.F_ROW_TRANSFER):
                     continue

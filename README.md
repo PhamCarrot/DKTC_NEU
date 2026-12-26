@@ -8,6 +8,8 @@ DKTC_NEU là app chạy trên máy cá nhân để soạn thời khóa biểu, t
 
 Bản hiện tại phù hợp để soạn lịch, canh ghế và thử các luồng đăng ký. Việc gửi lệnh mới được kiểm trên cổng mô phỏng. Nếu thử đăng ký trên cổng thật, hãy theo dõi kết quả trực tiếp trên cổng. Nhánh `main` khóa hủy và chuyển lớp trên cổng thật.
 
+Đây là dự án cá nhân, không thuộc Đại học Kinh tế Quốc dân và không được trường xác nhận. App đăng nhập và gửi yêu cầu tới cổng bằng tài khoản của bạn. Hãy xem quy định của trường về công cụ tự động trước khi dùng, và luôn đối chiếu kết quả đăng ký trên trang của trường.
+
 ## Cài đặt
 
 Cần Python 3.11 trở lên.
@@ -46,6 +48,8 @@ Mở `http://127.0.0.1:8788` trong trình duyệt. Dùng `--secret-store memory`
 4. Xem kết quả trong **Nhật ký gửi**. Nếu lệnh hiện **Chưa xác nhận**, kiểm tra danh sách lớp trên cổng NEU trước khi thử lại.
 
 ![Danh mục lớp và thông tin ghế trong DKTC_NEU](docs/images/catalog.png)
+
+Khi cổng đóng, danh mục có thể hiện số môn nhưng chưa có lớp. Khi cổng mở, app tải lại danh mục trống một lần. Nếu vẫn chưa thấy lớp, kiểm tra học kỳ và bấm **Làm mới danh mục**. Chỉ chọn lớp sau khi cổng trả mã lớp và lịch học.
 
 ## Thông báo Telegram và Discord
 

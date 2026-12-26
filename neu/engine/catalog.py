@@ -9,6 +9,7 @@ from neu import adapter, schedule
 from neu.auth import AuthLocked, AuthRejected
 from neu.engine import ApiError, _num
 from neu.engine.budget import PRIO_CATALOG, PRIO_READBACK
+from neu.engine.eligibility import class_details
 from neu.portal import PortalError, PortalSession
 
 log = logging.getLogger("neu.runtime")
@@ -111,6 +112,15 @@ class CatalogMixin:
         with self.lock:
             if self._stopping.is_set() or context != self.read_context():
                 return
+            for i, row in enumerate(classes):
+                cid = row["class_id"]
+                sample = self.seats.get(cid)
+                if not sample:
+                    continue
+                if sample["updated_at"] > row["updated_at"]:
+                    classes[i] = self.store.class_row(key, cid, code) or row
+                else:
+                    self.raw[cid] = row["raw"]
             self.store.replace_catalog_type(key, code, [{
                 "course_id": c["study_unit"], "name": c["name"], "credits": _num(c["credits"]),
                 "group_path": c["group_path"], "is_elective": c["is_elective"]} for c in courses], classes,
@@ -123,6 +133,7 @@ class CatalogMixin:
                              priority: int = PRIO_CATALOG, store_regist_type: str | None = None):
         req_rtype = regist_type or adapter.DEFAULT_REGIST_TYPE
         stored_rtype = regist_type if store_regist_type is None else store_regist_type
+        started = time.time()
         try:
             r = session.read("POST", adapter.EP_CLASSES,
                              json={adapter.P1: program, adapter.P2: req_rtype, adapter.P3: course_id},
@@ -134,7 +145,6 @@ class CatalogMixin:
             return None, f"đăng nhập lại lỗi: {e}"
         if r.status != 200 or not r.json_ok or not adapter.class_rows_valid(r.data):
             return None, f"HTTP {r.status}" + ("" if r.json_ok else " (không phải JSON)")
-        now = time.time()
         out = []
         for row in r.data:
             slots, ok = schedule.parse(row.get(adapter.F_SCHEDULES))
@@ -143,7 +153,7 @@ class CatalogMixin:
                         "course_id": row.get(adapter.F_STUDY_UNIT) or course_id,
                         "schedule_raw": row.get(adapter.F_SCHEDULES), "slots": slots, "parse_ok": ok,
                         "professor": row.get(adapter.F_PROFESSOR), "max": maximum, "current": current,
-                        "empty": empty, "raw": row, "updated_at": now})
+                        "empty": empty, "raw": row, "updated_at": started})
         return out, None
 
     def catalog_types(self, semester_key: str | None = None) -> list[dict]:
@@ -342,6 +352,7 @@ class CatalogMixin:
     def _apply_seat_round(self, results, due, *, ts: float, publish: bool) -> list[dict]:
         key = self.semester_key()
         batch, changed_rows, openings = [], [], []
+        details_changed = False
         plan_ids = self.plan_class_ids()
         for (_course_id, rtype), (rows, _err) in zip(due, results, strict=True):
             if rows is None:
@@ -351,22 +362,30 @@ class CatalogMixin:
                 prev = self.seats.get(cid)
                 if prev is not None and ts < prev["updated_at"]:
                     continue
+                stored = self.store.class_row(key, cid, row["regist_type"]) if key else None
+                if stored and ts < (stored["updated_at"] or 0):
+                    continue
                 if prev is not None and (prev["empty"], prev["current"]) != (row["empty"], row["current"]):
                     self.full_marks.pop(cid, None)
                 self.seats[cid] = {"empty": row["empty"], "current": row["current"], "max": row["max"], "updated_at": ts}
                 self.raw[cid] = row["raw"]
                 batch.append({"class_id": cid, "regist_type": rtype, "empty": row["empty"],
                               "current": row["current"], "max": row["max"]})
-                if prev is None or (prev["empty"], prev["current"], prev["max"]) != (row["empty"], row["current"], row["max"]):
-                    changed_rows.append(row)
-                    if prev is not None:
+                changed = stored is None or class_details(stored) != class_details(row)
+                counts_changed = prev is None or any(prev[k] != row[k] for k in ("empty", "current", "max"))
+                details_changed |= changed
+                if changed or counts_changed:
+                    changed_rows.append({**row, "updated_at": ts})
+                    if prev is not None and counts_changed:
                         self.store.record_seat_event(cid, key, prev["empty"], row["empty"], ts)
                     if (row["empty"] or 0) > 0 and (prev is None or not prev["empty"]) and cid in plan_ids:
                         openings.append(row)
-                elif key and cid in plan_ids and self.store.class_row(key, cid, row["regist_type"]) is None:
-                    changed_rows.append(row)
         if changed_rows and key:
             self.store.upsert_classes(key, changed_rows)
+            if details_changed:
+                self.reopen_structural_stops()
+                self._publish_plan()
+                self.publish("catalog", {"catalog_types": self.catalog_types()})
         if publish:
             self.publish_seat_batch(batch, ts=ts)
         self.on_seats(openings)

@@ -1,6 +1,6 @@
 # API cục bộ
 
-App lắng nghe trên `http://127.0.0.1:8788` theo mặc định. Trình duyệt đọc trạng thái qua `GET /api/state` rồi nhận thay đổi qua `GET /api/events`. Mã xử lý API nằm trong `neu/api.py`, còn giao diện gọi API qua `ui/js/api.js`.
+App lắng nghe trên `http://127.0.0.1:8788` theo mặc định. Trình duyệt mở `GET /api/events` và đọc trạng thái qua `GET /api/state` khi kết nối hoặc kết nối lại. Mã xử lý API nằm trong `neu/api.py`, còn giao diện gọi API qua `ui/js/api.js`.
 
 ## Bảo mật và quy ước giao tiếp
 
@@ -37,6 +37,12 @@ App lắng nghe trên `http://127.0.0.1:8788` theo mặc định. Trình duyệt
 - `GET /api/classes` mặc định trả danh mục của học kỳ đang soạn. `course_id` lọc theo `StudyUnitID`. Thêm `include_hidden=1` hoặc `include_hidden=true` để lấy cả các lớp cùng môn bị ẩn khỏi danh mục. Mỗi mã lớp xuất hiện một lần. Lớp ẩn có thể có `regist_type: null`. Nếu thiếu dữ liệu trong bộ đệm, app có thể đọc thêm từ cổng. Lỗi đọc trả `502 portal_unreachable`.
 - Mỗi học kỳ có tối đa 500 mục và mỗi mục có tối đa 50 lớp dự phòng. Khi sửa danh sách lớp cùng chế độ của mục, app kiểm tra cả hai trước khi lưu. Kích thước JSON yêu cầu tối đa 256 KiB.
 
+### Sửa kế hoạch từ nhiều cửa sổ
+
+- Khi thêm mục hoặc đổi chế độ hay danh sách lớp, giao diện gửi `expected_auto_register_enabled` bằng giá trị công tắc đã hiển thị. Nếu công tắc trên máy chủ vừa đổi, máy chủ từ chối toàn bộ thao tác với `409 stale_settings`. Tải lại trạng thái và kiểm tra trước khi thao tác lại.
+- `PATCH /api/plan/items/<id>` nhận `append_backup` là một đối tượng gồm `class_id` và `regist_type`. Máy chủ nối vào danh sách mới nhất ngay trong khóa của mục. Không gửi cùng `primary` hoặc `backups`. Giới hạn vẫn là 50 dự phòng.
+- Khi thay cả danh sách, giao diện gửi `expected_options` là mảng mã lớp theo thứ tự cũ, bắt đầu bằng lớp chính. Nếu thứ tự đã đổi, máy chủ trả `409 stale_options`. Các trường `expected_*` là tùy chọn để tương thích với máy khách cũ. Máy khách bỏ qua các trường này sẽ không được cảnh báo khi dữ liệu đã cũ.
+
 ### Tín chỉ
 
 - `credits` có `used`, `cap`, `cap_source`, `schedule` và `planned_total`. Các giá trị `cap_source` gồm `default`, `schedule_round1`, `schedule_round2` và `registered_over_18`.
@@ -46,12 +52,13 @@ App lắng nghe trên `http://127.0.0.1:8788` theo mặc định. Trình duyệt
 
 ### Quyền gửi
 
-- `capabilities` có `read_only`, `register_enabled`, `drop_enabled`, `transfer_enabled`, `auto_upgrade_enabled` và `lock_reason`. Chạy với `--read-only` tắt mọi quyền gửi. Đăng ký tay trả kết quả `blocked`. Khi khóa tay đang bật trên cổng NEU, `/api/actions/drop` và `/api/actions/swap` trả `403 capability_locked`.
+- `capabilities` có `read_only`, `register_enabled`, `drop_enabled`, `transfer_enabled`, `auto_upgrade_enabled` và `lock_reason`. Chạy với `--read-only` tắt mọi quyền gửi tới cổng. Giá trị `settings.auto_register_enabled` trong hồ sơ vẫn được giữ. Nếu giá trị này đang bật, giao diện hiện cảnh báo và cho phép tắt qua `PATCH /api/settings`. Đăng ký tay trả kết quả `blocked`. Khi khóa tay đang bật trên cổng NEU, `/api/actions/drop` và `/api/actions/swap` trả `403 capability_locked`.
 - Mỗi lớp trong `registered` có `can_delete` và `can_transfer`, lấy từ `IsDelete` và `IsTranfer` trong `Rows`. App kiểm tra thêm `gate.allow`, `capabilities` và điều kiện của từng lớp.
 
 ### Kiểm tra trước khi gửi
 
 - Các trường `regist_type` trong lệnh ghi nhận mã chữ và số dài tối đa 12 ký tự. Mã sai trả `400 invalid_body`.
+- Giao diện chuyển `precheck_id` từ `POST /api/actions/precheck` sang `POST /api/actions/register`. Phiếu có hiệu lực một lần trong 30 giây. Phiếu mới cho cùng lớp và loại đăng ký thay thế phiếu cũ. Nếu phiếu hết hạn hoặc thông tin lớp, đợt, số tín chỉ hay xung đột thay đổi, kết quả là `attempt.outcome = blocked`. Bấm **Kiểm tra lại** để xem cảnh báo mới. Nếu không truyền mã phiếu, máy chủ tự tiền kiểm.
 - `precheck.local_check.credit_unknown` báo thiếu số tín chỉ đã dùng hoặc số tín chỉ của lớp. App chặn lệnh vượt trần tín chỉ, kể cả khi đăng ký tay. Các lớp thuộc nhóm cha–con cũng bị chặn khi tiền kiểm, đăng ký tay và tự đăng ký. Lỗi `precheck_failed` chỉ báo lỗi đọc từ cổng hoặc lỗi mạng.
 - `POST /api/actions/swap` nhận `acknowledge_warnings` để xác nhận cảnh báo lịch chưa đọc được hoặc xung đột khi chuyển nhóm cùng môn. App giữ chỗ cho lớp đích khi xử lý song song và dừng chuỗi khi đợt, chương trình hoặc học kỳ đổi. Chuyển nhóm chỉ được xác nhận khi danh sách đã đăng ký có lớp mới và đã bỏ lớp cũ.
 
@@ -85,7 +92,7 @@ Mục kế hoạch có `pending_unconfirmed_turns` cho các đợt thuộc chư�
 
 ## Sự kiện SSE và Cảnh báo bền
 
-- **Sự kiện SSE (`/api/events`):** Phát `ping` lúc kết nối và định kỳ giữ kết nối; đẩy các thay đổi trạng thái qua `seat_batch`, `attempt`, `plan`, `gate`, `health`, `credits`, `registered`, `session`, `catalog` và `alert`. `session` báo khi đăng nhập nền kết thúc. `catalog` báo danh mục vừa cập nhật để UI đọc danh sách lớp. Khung `ping` không có `id`. Header `Last-Event-ID` hoặc tham số `last_event_id` cho phép phát lại sự kiện. Khi đã mất dữ liệu, `stream_gap` mang con trỏ hiện hành để trình duyệt nối lại đúng phiên. Giao diện đọc lại `GET /api/state` và giữ sự kiện mới trong lúc đồng bộ.
+- **Sự kiện SSE (`/api/events`):** Phát `ping` lúc kết nối và định kỳ giữ kết nối; đẩy các thay đổi trạng thái qua `seat_batch`, `attempt`, `plan`, `gate`, `health`, `credits`, `registered`, `session`, `catalog`, `settings` và `alert`. Sau mỗi lần lưu, `settings` mang cùng nội dung công khai như `GET /api/settings`, không kèm bí mật. `session` báo khi đăng nhập nền kết thúc. `catalog` báo danh mục vừa cập nhật để UI đọc danh sách lớp. Khung `ping` không có `id`. Header `Last-Event-ID` hoặc tham số `last_event_id` cho phép phát lại sự kiện. Khi đã mất dữ liệu, `stream_gap` mang con trỏ hiện hành để trình duyệt nối lại đúng phiên. Giao diện đọc lại `GET /api/state` và giữ sự kiện mới trong lúc đồng bộ.
 - Khi trạng thái hoặc đợt của cổng đổi, server gửi thêm `plan` nếu kế hoạch đang xem có mục chưa xác nhận. Hàng kế hoạch và cảnh báo gắn với mục cập nhật nút mở khóa ngay khi nhận `gate`.
 - **Các loại cảnh báo (`alert.kind`):** `db_corrupt`, `circuit_open`, `auth_locked`, `turn_changed`, `semester_mismatch`, `false_open`, `lost_seat`, `unconfirmed_turn_mismatch`.
 
@@ -97,7 +104,7 @@ Mục kế hoạch có `pending_unconfirmed_turns` cho các đợt thuộc chư�
 | 401 | `not_authenticated`, `invalid_credentials` |
 | 403 | `invalid_token`, `foreign_origin`, `foreign_host`, `capability_locked` |
 | 404, 405 | `not_found`, `item_not_found`, `class_not_found`, `method_not_allowed` |
-| 409 | `setup_incomplete`, `gate_open`, `gate_closed`, `item_locked`, `class_in_other_item`, `held_option_required`, `not_resumable`, `not_unconfirmed`, `turn_still_active`, `not_dismissible`, `not_registered`, `nothing_to_acknowledge`, `reconcile_pending`, `no_class_object` |
+| 409 | `setup_incomplete`, `gate_open`, `gate_closed`, `item_locked`, `class_in_other_item`, `held_option_required`, `not_resumable`, `not_unconfirmed`, `turn_still_active`, `not_dismissible`, `not_registered`, `nothing_to_acknowledge`, `reconcile_pending`, `no_class_object`, `stale_settings`, `stale_options` |
 | 413 | `payload_too_large` |
 | 423 | `auth_locked` |
 | 500, 502 | `internal_error`, `secret_store_failed`, `portal_unreachable`, `precheck_failed` |

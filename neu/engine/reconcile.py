@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 
+from neu import evidence
 from neu.engine import ApiError
 from neu.engine.execute import READBACK_WINDOW
 from neu.engine.sync import Snapshot
@@ -120,6 +121,7 @@ class ReconcileMixin:
             fields = {"outcome": "rejected", "reconciled": True, "outcome_at": time.time(),
                       "reason": "Đối soát: hai lần readback hợp lệ, cách nhau một cửa sổ chờ, đều cho thấy lệnh không có hiệu lực."}
         self.store.update_attempt(aid, **fields)
+        evidence.record_settled(self.store, attempt, fields["outcome"], "reconcile")
         self.reservations.release(aid)
         if attempt.get("item_id"):
             self._clear_attempt_alert(f"unconfirmed-turn-{attempt['item_id']}")
@@ -175,6 +177,7 @@ class ReconcileMixin:
         fields = {"outcome": "verified" if applied else "rejected", "reconciled": True, "outcome_at": time.time(),
                   "reason": "Người dùng đã kiểm tra trực tiếp và mở khóa lệnh."}
         self.store.update_attempt(aid, **fields)
+        evidence.record_settled(self.store, attempt, fields["outcome"], "manual")
         self.reservations.release(aid)
         self._startup_ids.discard(aid)
         self.reconciler._absent.pop(aid, None)

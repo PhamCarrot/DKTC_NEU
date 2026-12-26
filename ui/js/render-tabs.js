@@ -29,10 +29,9 @@ export function backupSelect(m, cls, idSuffix) {
     </select>`;
 }
 
-export function registerButton(m, cls, { itemId = null, compact = false } = {}) {
+export function registerButton(m, cls, { itemId = null, compact = false, conflicts = classConflicts(m, cls) } = {}) {
   if (m.regSet.has(cls.class_id)) return `<span class="badge done">Đã ĐK</span>`;
   const reason = registerBlock(m, cls);
-  const conflicts = classConflicts(m, cls);
   const risky = conflicts.some((c) => c.tone === "danger") || cls.empty === 0;
   const label = compact ? "ĐK ngay" : "Đăng ký ngay";
   const tone = risky ? " warn" : "";
@@ -117,12 +116,26 @@ function registeredSection(m) {
   </section>`;
 }
 
-function catalogSection(m) {
-  const { ui, store } = m;
-  const f = ui.catalog;
-  const types = store.catalogTypes || [];
-  const countBy = new Map();
-  for (const c of store.classes) countBy.set(c.regist_type, (countBy.get(c.regist_type) || 0) + 1);
+function catalogRow(m, c) {
+  if (typeof c === "string") return c;
+  const sm = seatMeta(c);
+  const conf = classConflicts(m, c);
+  const inPlan = planRef(m, c.class_id);
+  const danger = conf.some((x) => x.tone === "danger");
+  const rowCls = !c.parse_ok ? "row-unparsed" : danger ? "row-conflict" : "";
+  return `<tr${rowCls ? ` class="${rowCls}"` : ""}>
+    <td class="mono">${h(c.class_id)}</td>
+    <td>${h(scheduleText(c))}<div class="cell-sub">${h(c.professor ?? "—")}</div>${conf.length || c.is_parent_child ? `<div class="cell-notes">${parentChildNote(c)}${conf.map((x) => `<span class="opt-note ${x.tone}">${h(x.label)}</span>`).join("")}</div>` : ""}</td>
+    <td class="num"><span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.short)}</span>${ageSpan(null, null, { cid: c.class_id, watched: m.watched.has(c.class_id) })}</td>
+    <td>${inPlan || (m.regSet.has(c.class_id) ? `<span class="muted">ngoài lịch</span>` : "")}</td>
+    <td class="col-plan">${inPlan ? "" : `<span class="action-sep"><button type="button" class="btn xs" data-act="add-item" data-class="${h(c.class_id)}" aria-label="+ Mục mới ${h(c.class_id)}">+ Mục mới</button>${backupSelect(m, c, `cat-${c.regist_type ?? ""}-${c.class_id}`)}</span>`}</td>
+    <td class="col-real">${registerButton(m, c, { compact: true, conflicts: conf })}</td>
+  </tr>`;
+}
+
+export function catalogResults(m) {
+  const { store } = m;
+  const f = m.ui.catalog;
   const q = f.query.trim().toLowerCase();
   const day = f.day === "all" ? null : Number(f.day);
   const list = store.classes.filter((c) => {
@@ -140,9 +153,34 @@ function catalogSection(m) {
     if (!byCourse.has(c.course_id)) byCourse.set(c.course_id, []);
     byCourse.get(c.course_id).push(c);
   }
+  const rows = [];
+  for (const group of byCourse.values()) {
+    const g = group[0];
+    const head = `<tr class="group-row"><td colspan="6"><strong>${h(g.course_name)}</strong> <span class="mono muted">${h(g.course_id)}</span> · ${h(g.credits)} TC · ${h(g.group_path)} · <span class="type-tag">${h(g.regist_type)}</span></td></tr>`;
+    rows.push(head);
+    rows.push(...group);
+  }
+  const more = moreButton("cat-more", shown.length, list.length);
+  const renderRow = (c) => catalogRow(m, c);
+  return { rows, more, query: f.query, renderRow };
+}
+
+function catalogSection(m, results) {
+  const { ui, store } = m;
+  const f = ui.catalog;
+  const types = store.catalogTypes || [];
+  const countBy = new Map();
+  for (const c of store.classes) countBy.set(c.regist_type, (countBy.get(c.regist_type) || 0) + 1);
   const failed = types.filter((t) => !t.ok);
   const lastFetch = Math.max(0, ...types.map((t) => t.fetched_at || 0));
-  const courseCount = new Set(store.classes.map((c) => c.course_id)).size;
+  const courseCount = store.classes.length
+    ? new Set(store.classes.map((c) => c.course_id)).size
+    : types.reduce((sum, t) => sum + (t.course_count || 0), 0);
+  const emptyMessage = store.classes.length ? "Không có lớp nào khớp bộ lọc."
+    : failed.length ? "Chưa tải được đầy đủ danh mục. Bấm Làm mới danh mục để thử lại."
+    : m.s.gate?.status === "closed"
+      ? "Cổng đang đóng và chưa trả về lớp cho học kỳ này. Khi cổng mở, ứng dụng sẽ tải lại danh mục."
+      : "Cổng chưa trả về lớp cho học kỳ này. Kiểm tra học kỳ hoặc bấm Làm mới danh mục.";
 
   const pills = [`<button type="button" class="type-pill${f.type === "all" ? " active" : ""}" data-act="cat-type" data-type="all">Tất cả <span class="mono">${store.classes.length}</span></button>`]
     .concat(
@@ -152,31 +190,7 @@ function catalogSection(m) {
     )
     .join("");
 
-  const rows = [...byCourse.values()]
-    .map((group) => {
-      const g = group[0];
-      const head = `<tr class="group-row"><td colspan="6"><strong>${h(g.course_name)}</strong> <span class="mono muted">${h(g.course_id)}</span> · ${h(g.credits)} TC · ${h(g.group_path)} · <span class="type-tag">${h(g.regist_type)}</span></td></tr>`;
-      const body = group
-        .map((c) => {
-          const sm = seatMeta(c);
-          const conf = classConflicts(m, c);
-          const inPlan = planRef(m, c.class_id);
-          const danger = conf.some((x) => x.tone === "danger");
-          const rowCls = !c.parse_ok ? "row-unparsed" : danger ? "row-conflict" : "";
-          return `<tr${rowCls ? ` class="${rowCls}"` : ""}>
-            <td class="mono">${h(c.class_id)}</td>
-            <td>${h(scheduleText(c))}<div class="cell-sub">${h(c.professor ?? "—")}</div>${conf.length || c.is_parent_child ? `<div class="cell-notes">${parentChildNote(c)}${conf.map((x) => `<span class="opt-note ${x.tone}">${h(x.label)}</span>`).join("")}</div>` : ""}</td>
-            <td class="num"><span class="seat seat-${sm.tone}" title="${h(sm.title)}">${h(sm.short)}</span>${ageSpan(null, null, { cid: c.class_id, watched: m.watched.has(c.class_id) })}</td>
-            <td>${inPlan || (m.regSet.has(c.class_id) ? `<span class="muted">ngoài lịch</span>` : "")}</td>
-            <td class="col-plan">${inPlan ? "" : `<span class="action-sep"><button type="button" class="btn xs" data-act="add-item" data-class="${h(c.class_id)}" aria-label="+ Mục mới ${h(c.class_id)}">+ Mục mới</button>${backupSelect(m, c, `cat-${c.regist_type ?? ""}-${c.class_id}`)}</span>`}</td>
-            <td class="col-real">${registerButton(m, c, { compact: true })}</td>
-          </tr>`;
-        })
-        .join("");
-      return head + body;
-    })
-    .join("");
-
+  const { rows, more, renderRow } = results || catalogResults(m);
   return `
   <section class="section-block">
     <div class="section-head">
@@ -188,7 +202,7 @@ function catalogSection(m) {
     <div class="filter-bar">
       <div class="type-pills" role="group" aria-label="Loại đăng ký">${pills}</div>
       <label class="sr-only" for="cat-q">Tìm lớp</label>
-      <input id="cat-q" class="input sm" type="search" placeholder="Tìm mã lớp, tên môn, giảng viên" value="${h(f.query)}" data-input="cat-query">
+      <input id="cat-q" class="input sm" type="search" placeholder="Tìm mã lớp, tên môn, giảng viên" value="${results ? "" : h(f.query)}" data-input="cat-query">
       <label class="sr-only" for="cat-day">Lọc theo thứ</label>
       <select id="cat-day" class="input sm" data-change="cat-day">
         <option value="all">Mọi thứ</option>
@@ -198,17 +212,18 @@ function catalogSection(m) {
       <label class="toggle-inline"><input type="checkbox" id="cat-noconf" data-change="cat-noconf"${f.noConflict ? " checked" : ""}> Không trùng lịch</label>
     </div>
     ${failed.map((t) => `<div class="inline-note danger">Loại ${h(t.code)} (${h(t.name)}) đọc lỗi: ${h(t.error)}. Các loại khác không bị ảnh hưởng. Bấm Làm mới danh mục để thử lại.</div>`).join("")}
-    ${list.length
-      ? `<div class="table-wrap" data-scroll-key="catalog-table"><table class="data-table catalog-table">
+    ${rows.length || results
+      ? `<div class="table-wrap" data-scroll-key="catalog-table" data-result-table><table class="data-table catalog-table">
           <thead><tr><th>Lớp</th><th>Lịch · giảng viên</th><th class="num">Trống/tối đa · mẫu</th><th>Trong lịch</th><th class="col-plan">Kế hoạch (không gửi gì)</th><th class="col-real">Gửi thật</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>${list.length > shown.length ? moreButton("cat-more", shown.length, list.length) : ""}`
-      : `<p class="section-empty">Không có lớp nào khớp bộ lọc.</p>`}
+          <tbody data-results>${results ? "" : rows.map(renderRow).join("")}</tbody>
+        </table></div><div data-more>${results ? "" : more}</div>`
+      : ""}
+    ${!rows.length || results ? `<p class="section-empty" data-empty-results>${emptyMessage}</p>` : ""}
   </section>`;
 }
 
-export function renderCatalog(m) {
-  return `<div class="scroll-view" data-scroll-key="catalog">${registeredSection(m)}${catalogSection(m)}</div>`;
+export function renderCatalog(m, results) {
+  return `<div class="scroll-view" data-scroll-key="catalog">${registeredSection(m)}${catalogSection(m, results)}</div>`;
 }
 
 // --- Attempt log ---------------------------------------------------------------------
